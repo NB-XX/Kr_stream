@@ -95,6 +95,13 @@ class StreamSlot {
     this.highestStallCount = 0;
     this.selectedSoopQuality = initialData?.selectedQuality || 'original';
 
+    // CI.ME 4K UHD 状态与签名 Cookie 自动续期
+    this.isCimeUhdMode = false;
+    this.cimeStandardLevels = [];
+    this.pendingCimeStandardHeight = null;
+    this.cimeUhdRefreshTimer = null;
+    this.cimeUhdResignAttempted = false;
+
     // 视频专业调试统计面板 (Stats for Nerds / Debug Info)
     this.debugCard = null;
     this.debugTimer = null;
@@ -620,6 +627,25 @@ class StreamSlot {
     // 画质切换 (支持多画质 Hls.js 分级平滑切换与单流重载)
     this.selectQuality.addEventListener('change', (e) => {
       const val = e.target.value;
+      if (this.currentStreamData?.platform === 'cime') {
+        if (val === 'cime_4k') {
+          this.switchCimeToUhd();
+          return;
+        }
+        if (this.isCimeUhdMode) {
+          if (val === '-1') {
+            this.switchCimeToStandard(-1, { toastText: '已切换画质: 自动' });
+            return;
+          }
+          if (val.startsWith('std:')) {
+            const h = parseInt(val.slice(4), 10);
+            if (!isNaN(h)) {
+              this.switchCimeToStandard(h, { toastText: `已切换画质: ${h}p` });
+              return;
+            }
+          }
+        }
+      }
       if (this.hls && this.hls.levels && this.hls.levels.length > 0) {
         const levelIdx = parseInt(val, 10);
         this.isForcedHighestQuality = false; // 用户主动干预，解除最高画质强制锁定
@@ -705,6 +731,12 @@ class StreamSlot {
     this.currentStreamData.streamUrl = finalUrl;
     this.currentStreamData.selectedCdn = newCdnKey;
 
+    if (platform === 'cime' && this.isCimeUhdMode) {
+      this.showToast('4K 流使用官方专用线路');
+      this.manager.saveState();
+      return;
+    }
+
     if (this.hls) {
       this.showLoading(`正在无缝切换至: ${newCdnKey}...`);
       this.hls.loadSource(finalUrl);
@@ -759,7 +791,8 @@ class StreamSlot {
             options: {
               broadNo: this.currentStreamData?.bno,
               quality: qualityKey,
-              cdnPreference: this.selectedCdn
+              cdnPreference: this.selectedCdn,
+              password: this.currentStreamData?.password || ''
             }
           }
         });
@@ -787,6 +820,149 @@ class StreamSlot {
       setTimeout(() => this.hideLoading(), 800);
     } else {
       this.hideLoading();
+    }
+    this.manager.saveState();
+  }
+
+  async signCimeUhdCookie(channelId) {
+    if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+      const res = await chrome.runtime.sendMessage({
+        action: 'SIGN_CIME_UHD_COOKIE',
+        payload: { channelId }
+      });
+      if (!res?.success || !res.data) {
+        throw new Error(res?.error || 'CI.ME 4K 鉴权失败');
+      }
+      return res.data;
+    }
+    return await StreamResolver.signCimeUhdCookie(channelId);
+  }
+
+  stopCimeUhdCookieRefresh() {
+    if (this.cimeUhdRefreshTimer) {
+      clearTimeout(this.cimeUhdRefreshTimer);
+      this.cimeUhdRefreshTimer = null;
+    }
+  }
+
+  async startCimeUhdCookieRefresh(channelId) {
+    this.stopCimeUhdCookieRefresh();
+    const targetId = String(channelId ?? '').trim();
+    if (!targetId) return null;
+
+    const info = await this.signCimeUhdCookie(targetId);
+    const scheduleNext = (signInfo) => {
+      this.stopCimeUhdCookieRefresh();
+      const expMs = Date.parse(signInfo?.expiresAt || '');
+      const refreshAfterSec = Number(signInfo?.refreshAfterSec) || 0;
+      const delayMs = Number.isFinite(expMs) && expMs > 0
+        ? Math.max(30000, expMs - Date.now() - refreshAfterSec * 1000)
+        : 120000;
+
+      this.cimeUhdRefreshTimer = setTimeout(async () => {
+        if (!this.isCimeUhdMode || String(this.currentStreamData?.cimeChannelId || '') !== targetId) {
+          return;
+        }
+        try {
+          const nextInfo = await this.signCimeUhdCookie(targetId);
+          scheduleNext(nextInfo);
+        } catch (err) {
+          console.warn(`[KRStream] 窗口 #${this.slotId} CI.ME 4K Cookie 续期异常，3s 后重试:`, err);
+          this.cimeUhdRefreshTimer = setTimeout(async () => {
+            if (!this.isCimeUhdMode || String(this.currentStreamData?.cimeChannelId || '') !== targetId) {
+              return;
+            }
+            try {
+              const retryInfo = await this.signCimeUhdCookie(targetId);
+              scheduleNext(retryInfo);
+            } catch (retryErr) {
+              console.warn(`[KRStream] 窗口 #${this.slotId} CI.ME 4K Cookie 续期重试失败:`, retryErr);
+            }
+          }, 3000);
+        }
+      }, delayMs);
+    };
+
+    scheduleNext(info);
+    return info;
+  }
+
+  async fetchCimeStandardLevels() {
+    const stdUrl = this.currentStreamData?.originalStreamUrl || this.currentStreamData?.streamUrl;
+    if (!stdUrl) return [];
+    try {
+      const res = await fetch(stdUrl, { credentials: 'omit' });
+      if (!res.ok) return [];
+      const text = await res.text();
+      const variants = StreamResolver.parseHlsVariants(text);
+      if (variants.length > 0) {
+        this.cimeStandardLevels = variants;
+        if (this.isCimeUhdMode && this.hls) {
+          this.populateQualities(this.hls.levels || []);
+        }
+      }
+      return variants;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  async switchCimeToUhd({ silent = false } = {}) {
+    if (this.currentStreamData?.platform !== 'cime' || !this.currentStreamData?.uhdStreamUrl) {
+      return false;
+    }
+    const cimeChannelId = this.currentStreamData.cimeChannelId;
+    this.isCimeUhdMode = true;
+    this.isForcedHighestQuality = true;
+    this.cimeUhdResignAttempted = false;
+
+    if (cimeChannelId) {
+      try {
+        await this.startCimeUhdCookieRefresh(cimeChannelId);
+      } catch (err) {
+        console.warn(`[KRStream] 窗口 #${this.slotId} CI.ME 4K 鉴权失败:`, err);
+        this.stopCimeUhdCookieRefresh();
+        this.isCimeUhdMode = false;
+        this.isForcedHighestQuality = false;
+        this.showToast('4K 鉴权失败，已使用标准画质');
+        return false;
+      }
+    }
+
+    this.currentStreamData.selectedQuality = 'cime_4k';
+    if (this.cimeStandardLevels.length === 0) {
+      this.fetchCimeStandardLevels().catch(() => {});
+    }
+
+    this.showLoading(`正在载入 2160p${this.currentStreamData.uhdFps || ''} (4K)...`);
+    this.startHlsPlay(this.currentStreamData.uhdStreamUrl, { withCredentials: true, isCimeUhd: true });
+    if (!silent) {
+      this.showToast(`已切换画质: 2160p${this.currentStreamData.uhdFps || ''} (4K)`);
+    }
+    this.manager.saveState();
+    return true;
+  }
+
+  switchCimeToStandard(targetHeight = null, { toastText = '' } = {}) {
+    this.stopCimeUhdCookieRefresh();
+    this.isCimeUhdMode = false;
+    this.isForcedHighestQuality = false;
+    this.pendingCimeStandardHeight = targetHeight;
+
+    if (this.currentStreamData) {
+      this.currentStreamData.selectedQuality = targetHeight && targetHeight > 0 ? `${targetHeight}p` : 'auto';
+    }
+    const standardUrl = this.currentStreamData?.streamUrl || StreamResolver.applyCdn(
+      this.currentStreamData?.originalStreamUrl,
+      'cime',
+      this.selectedCdn
+    );
+    if (!standardUrl) return;
+
+    this.showLoading('正在切换至标准画质...');
+    this.startHlsPlay(standardUrl, { withCredentials: false, isCimeUhd: false });
+    if (toastText) {
+      this.showToast(toastText);
     }
     this.manager.saveState();
   }
@@ -864,6 +1040,13 @@ class StreamSlot {
   }
 
   async loadStream(streamData) {
+    const prevStreamData = this.currentStreamData ? { ...this.currentStreamData } : null;
+    const prevSelectedCdn = this.selectedCdn;
+    const prevSelectedQuality = this.selectedSoopQuality;
+    const prevStartTime = this.streamStartTime;
+    const prevLabel = this.labelStreamer?.textContent || '';
+    const hadActiveStream = Boolean(this.hls);
+
     this.currentStreamData = { ...streamData };
     let { streamUrl, platform, streamer, title, channelId } = streamData;
     const prefs = getUserPrefs();
@@ -892,6 +1075,63 @@ class StreamSlot {
 
     this.showLoading(`正在连接 ${streamer || channelId} 直播源...`);
     this.labelStreamer.textContent = streamer || channelId || '未知主播';
+
+    if (!streamUrl) {
+      try {
+        const resolveInput = `${platform === 'cime' ? 'https://ci.me/@' : platform === 'chzzk' ? 'https://chzzk.naver.com/live/' : 'https://play.sooplive.com/'}${channelId}`;
+        const resolveOptions = {
+          broadNo: streamData.broadNo || streamData.bno,
+          cdnPreference: this.selectedCdn,
+          password: streamData.password || ''
+        };
+        const app = this.manager?.app || window.__KRSTREAM_APP__;
+        const res = app?.resolveStreamWithPassword
+          ? await app.resolveStreamWithPassword(resolveInput, resolveOptions, streamData)
+          : await chrome.runtime.sendMessage({
+              action: 'RESOLVE_STREAM',
+              payload: { input: resolveInput, options: resolveOptions }
+            });
+        if (res?.cancelled) {
+          if (prevStreamData && hadActiveStream) {
+            this.currentStreamData = prevStreamData;
+            this.selectedCdn = prevSelectedCdn;
+            this.selectedSoopQuality = prevSelectedQuality;
+            this.streamStartTime = prevStartTime;
+            if (this.labelStreamer) this.labelStreamer.textContent = prevLabel;
+          } else {
+            this.currentStreamData = null;
+            if (this.labelStreamer) this.labelStreamer.textContent = '';
+            this.guideComic?.classList.remove('hidden');
+          }
+          this.hideLoading();
+          return;
+        }
+        if (res && res.success && res.data?.streamUrl) {
+          streamUrl = res.data.streamUrl;
+          this.currentStreamData = { ...this.currentStreamData, ...res.data };
+          const resolvedOpen = res.data.openTime || res.data.openDate;
+          if (resolvedOpen) {
+            if (typeof resolvedOpen === 'number') {
+              this.streamStartTime = resolvedOpen > 1e11 ? resolvedOpen : resolvedOpen * 1000;
+            } else if (typeof resolvedOpen === 'string') {
+              const iso = resolvedOpen.includes('T') ? resolvedOpen : resolvedOpen.replace(' ', 'T');
+              const tz = iso.includes('+') || iso.includes('Z') ? iso : `${iso}+09:00`;
+              const t = new Date(tz).getTime();
+              this.streamStartTime = (!isNaN(t) && t > 0) ? t : (Date.parse(resolvedOpen) || 0);
+            }
+          } else if (res.data.btime) {
+            this.streamStartTime = Date.now() - res.data.btime * 1000;
+          }
+        } else {
+          this.showLoading(`获取直播流失败: ${res?.data?.message || res?.error || '主播可能未开播'}`);
+          return;
+        }
+      } catch (e) {
+        this.showLoading(`解析异常: ${e.message}`);
+        return;
+      }
+    }
+
     this.isCatchReplayMode = false;
     this.hasInitialLiveSynced = false;
     this.isForcedHighestQuality = true;
@@ -919,41 +1159,6 @@ class StreamSlot {
       this.btnCtrlReplay.classList.remove('active');
       this.btnCtrlReplay.title = platform === 'soop' ? '开启实时回看 (SOOP Catch 归档回看)' : '开启实时回看 (Chzzk 10分钟时光机)';
       if (this.ctrlReplayTag) this.ctrlReplayTag.textContent = platform === 'soop' ? '回看' : '时光机';
-    }
-
-    if (!streamUrl) {
-      try {
-        const res = await chrome.runtime.sendMessage({
-          action: 'RESOLVE_STREAM',
-          payload: {
-            input: `${platform === 'cime' ? 'https://ci.me/@' : platform === 'chzzk' ? 'https://chzzk.naver.com/live/' : 'https://play.sooplive.com/'}${channelId}`,
-            options: { broadNo: streamData.broadNo, cdnPreference: this.selectedCdn }
-          }
-        });
-        if (res.success && res.data?.streamUrl) {
-          streamUrl = res.data.streamUrl;
-          this.currentStreamData = { ...this.currentStreamData, ...res.data };
-          const resolvedOpen = res.data.openTime || res.data.openDate;
-          if (resolvedOpen) {
-            if (typeof resolvedOpen === 'number') {
-              this.streamStartTime = resolvedOpen > 1e11 ? resolvedOpen : resolvedOpen * 1000;
-            } else if (typeof resolvedOpen === 'string') {
-              const iso = resolvedOpen.includes('T') ? resolvedOpen : resolvedOpen.replace(' ', 'T');
-              const tz = iso.includes('+') || iso.includes('Z') ? iso : `${iso}+09:00`;
-              const t = new Date(tz).getTime();
-              this.streamStartTime = (!isNaN(t) && t > 0) ? t : (Date.parse(resolvedOpen) || 0);
-            }
-          } else if (res.data.btime) {
-            this.streamStartTime = Date.now() - res.data.btime * 1000;
-          }
-        } else {
-          this.showLoading(`获取直播流失败: ${res.error || '主播可能未开播'}`);
-          return;
-        }
-      } catch (e) {
-        this.showLoading(`解析异常: ${e.message}`);
-        return;
-      }
     }
 
     // 根据选定的 CDN 适配最终播放流
@@ -1020,8 +1225,10 @@ class StreamSlot {
     const shouldEnableSubs = streamData.subtitlesEnabled !== undefined
       ? Boolean(streamData.subtitlesEnabled)
       : Boolean(prefs.autoSubs);
+    const subSupported = this.subtitleEngine.isStreamSubtitleSupported(this.currentStreamData);
+    this.subtitleEngine.setSupported(subSupported);
 
-    if (shouldEnableSubs) {
+    if (subSupported && shouldEnableSubs) {
       this.subtitleEngine.enabled = true;
       this.subtitleEngine.updateButtonState();
       this.subtitleEngine.start();
@@ -1030,6 +1237,7 @@ class StreamSlot {
       this.subtitleEngine.updateButtonState();
       this.subtitleEngine.stop();
     }
+    this.subtitleEngine.checkStreamSupport(this.currentStreamData);
 
     // 启动实时弹幕 (Bilibili/Niconico 弹幕引擎)
     if (this.danmakuEngine) {
@@ -1044,7 +1252,26 @@ class StreamSlot {
       this.danmakuEngine.start(this.currentStreamData);
     }
 
-    this.startHlsPlay(streamUrl);
+    this.stopCimeUhdCookieRefresh();
+    this.isCimeUhdMode = false;
+    this.cimeStandardLevels = [];
+    this.pendingCimeStandardHeight = null;
+    this.cimeUhdResignAttempted = false;
+
+    const wantCimeUhd =
+      platform === 'cime' &&
+      Boolean(this.currentStreamData.uhdStreamUrl) &&
+      (streamData.selectedQuality === 'cime_4k' ||
+        (!streamData.selectedQuality && (prefs.preferredQuality || 'highest') === 'highest'));
+
+    if (wantCimeUhd) {
+      const ok = await this.switchCimeToUhd({ silent: true });
+      if (!ok) {
+        this.startHlsPlay(streamUrl);
+      }
+    } else {
+      this.startHlsPlay(streamUrl);
+    }
     this.startClockSync();
     this.manager.saveState();
   }
@@ -1056,11 +1283,13 @@ class StreamSlot {
     }
 
     const isReplay = options.isReplay !== undefined ? options.isReplay : this.isCatchReplayMode;
+    const isCimeUhd = Boolean(options.isCimeUhd);
+    const withCredentials = Boolean(options.withCredentials);
 
     if (Hls.isSupported()) {
       const hlsConfig = {
         enableWorker: true,
-        lowLatencyMode: !isReplay,
+        lowLatencyMode: !isReplay && !isCimeUhd,
         backBufferLength: isReplay ? 1200 : 600, // 回看模式允许 20 分钟历史缓存
         maxBufferLength: isReplay ? 60 : 30,
         maxMaxBufferLength: 600, // 暂停时支持扩展至 600 秒
@@ -1074,9 +1303,12 @@ class StreamSlot {
         maxLiveSyncPlaybackRate: 1.0,
         liveDurationInfinity: Boolean(isReplay),
         xhrSetup: function (xhr) {
-          xhr.withCredentials = false;
+          xhr.withCredentials = withCredentials;
         }
       };
+      if (isCimeUhd && !isReplay) {
+        hlsConfig.liveSyncDuration = 2.6;
+      }
 
       try {
         this.hls = new Hls(hlsConfig);
@@ -1149,6 +1381,39 @@ class StreamSlot {
       });
 
       this.hls.on(Hls.Events.ERROR, (event, data) => {
+        if (this.isCimeUhdMode && this.currentStreamData?.platform === 'cime') {
+          if (data.fatal && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            if (!this.cimeUhdResignAttempted && this.currentStreamData?.cimeChannelId) {
+              this.cimeUhdResignAttempted = true;
+              this.startCimeUhdCookieRefresh(this.currentStreamData.cimeChannelId)
+                .then(() => {
+                  if (this.hls && this.isCimeUhdMode) {
+                    this.hls.startLoad();
+                  }
+                })
+                .catch(() => {
+                  if (this.isCimeUhdMode) {
+                    this.switchCimeToStandard(1080, { toastText: '4K 播放受限，已自动回退 1080p' });
+                  }
+                });
+              return;
+            }
+            this.switchCimeToStandard(1080, { toastText: '4K 播放受限，已自动回退 1080p' });
+            return;
+          }
+          if (data.fatal && data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            this.switchCimeToStandard(1080, { toastText: '4K 解码受限，已自动回退 1080p' });
+            return;
+          }
+          if (!data.fatal && data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR) {
+            this.highestStallCount = (this.highestStallCount || 0) + 1;
+            if (this.highestStallCount >= 2) {
+              this.switchCimeToStandard(1080, { toastText: '4K 缓冲受限，已自动回退 1080p' });
+              return;
+            }
+          }
+        }
+
         // 最高画质分片加载异常或超时，自动平滑降级至 Auto (Chzzk) 或高清 (SOOP)
         if (this.isForcedHighestQuality && this.hls) {
           if (data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR || 
@@ -1830,8 +2095,61 @@ class StreamSlot {
       return;
     }
 
+    if (this.currentStreamData?.platform === 'cime' && this.isCimeUhdMode) {
+      this.selectQuality.innerHTML = '<option value="-1">自动</option>';
+      const fpsStr = this.currentStreamData.uhdFps || '';
+      const uhdLvl = levels && levels[0];
+      const uhdBps = uhdLvl?.bitrate ? `, ${Math.round(uhdLvl.bitrate / 1000)} kbps` : '';
+      const uhdOpt = document.createElement('option');
+      uhdOpt.value = 'cime_4k';
+      uhdOpt.textContent = `2160p${fpsStr} (4K${uhdBps})`;
+      this.selectQuality.appendChild(uhdOpt);
+
+      for (const v of this.cimeStandardLevels) {
+        const opt = document.createElement('option');
+        opt.value = `std:${v.height}`;
+        const bpsStr = v.bitrate ? ` (${Math.round(v.bitrate / 1000)} kbps)` : '';
+        opt.textContent = `${v.height}p${bpsStr}`;
+        this.selectQuality.appendChild(opt);
+      }
+      this.selectQuality.value = 'cime_4k';
+      return;
+    }
+
     this.selectQuality.innerHTML = '<option value="-1">自动</option>';
+    if (this.currentStreamData?.platform === 'cime') {
+      const fpsStr = this.currentStreamData.uhdFps || '';
+      if (this.currentStreamData.uhdStreamUrl) {
+        const uhdOpt = document.createElement('option');
+        uhdOpt.value = 'cime_4k';
+        uhdOpt.textContent = `2160p${fpsStr} (4K)`;
+        this.selectQuality.appendChild(uhdOpt);
+      } else if (this.currentStreamData.uhdActive && !this.currentStreamData.canWatchUhd) {
+        const lockedOpt = document.createElement('option');
+        lockedOpt.value = 'cime_4k_locked';
+        lockedOpt.disabled = true;
+        lockedOpt.textContent = '2160p (4K 需登录/权限)';
+        this.selectQuality.appendChild(lockedOpt);
+      }
+    }
     if (!levels || levels.length === 0) return;
+
+    if (this.currentStreamData?.platform === 'cime') {
+      const byHeight = new Map();
+      levels.forEach((lvl) => {
+        if (!lvl.height || lvl.height <= 0) return;
+        const prev = byHeight.get(lvl.height);
+        if (!prev || (lvl.bitrate || 0) > prev.bitrate) {
+          byHeight.set(lvl.height, {
+            width: lvl.width || 0,
+            height: lvl.height,
+            bitrate: lvl.bitrate || 0,
+            frameRate: Math.round(lvl.frameRate || 0)
+          });
+        }
+      });
+      this.cimeStandardLevels = [...byHeight.values()].sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate));
+    }
 
     // 计算并寻找最优/最高画质分级 (优先 height 最大，同高度下比对 bitrate)
     let highestIdx = -1;
@@ -1853,6 +2171,35 @@ class StreamSlot {
       opt.textContent = isTop ? `${height} (原画最高${bitrateStr ? ', ' + bitrateStr : ''})` : `${height}${bitrateStr ? ' (' + bitrateStr + ')' : ''}`;
       this.selectQuality.appendChild(opt);
     });
+
+    if (this.currentStreamData?.platform === 'cime' && this.pendingCimeStandardHeight !== null && this.hls) {
+      const targetH = this.pendingCimeStandardHeight;
+      this.pendingCimeStandardHeight = null;
+      if (targetH === -1) {
+        this.isForcedHighestQuality = false;
+        this.hls.startLevel = -1;
+        this.hls.currentLevel = -1;
+        this.selectQuality.value = '-1';
+      } else {
+        let targetIdx = -1;
+        let bestScore = -1;
+        levels.forEach((lvl, idx) => {
+          if ((lvl.height || 0) <= targetH) {
+            const s = (lvl.height || 0) * 10000000 + (lvl.bitrate || 0);
+            if (s > bestScore) {
+              bestScore = s;
+              targetIdx = idx;
+            }
+          }
+        });
+        if (targetIdx < 0) targetIdx = highestIdx;
+        this.isForcedHighestQuality = (targetIdx === highestIdx);
+        this.hls.startLevel = targetIdx;
+        this.hls.currentLevel = targetIdx;
+        this.selectQuality.value = String(targetIdx);
+      }
+      return;
+    }
 
     // 根据默认画质偏好选择目标清晰度
     const prefQ = getUserPrefs().preferredQuality || 'highest';
@@ -2190,8 +2537,11 @@ class StreamSlot {
     // 11. CDN Node
     let cdnHost = '--';
     try {
-      if (this.currentStreamData?.streamUrl) {
-        cdnHost = new URL(this.currentStreamData.streamUrl).hostname;
+      const activeUrl = (this.isCimeUhdMode && this.currentStreamData?.uhdStreamUrl)
+        ? this.currentStreamData.uhdStreamUrl
+        : this.currentStreamData?.streamUrl;
+      if (activeUrl) {
+        cdnHost = new URL(activeUrl).hostname;
       }
     } catch (e) {}
     const elCdn = this.debugCard.querySelector(`#dbg-cdn-${this.slotId}`);
@@ -2394,6 +2744,14 @@ class StreamSlot {
           color: #00ffa3;
           font-weight: bold;
         }
+        .pip-btn.disabled,
+        .pip-btn.disabled:hover {
+          opacity: 0.38;
+          cursor: not-allowed;
+          background: rgba(255, 255, 255, 0.06);
+          border-color: rgba(255, 255, 255, 0.12);
+          color: #71717a;
+        }
         .pip-btn-retrieve {
           background: #2563eb;
           border-color: #3b82f6;
@@ -2447,7 +2805,7 @@ class StreamSlot {
         </div>
         <div class="pip-ctrl-group">
           <button class="pip-btn ${this.danmakuEngine?.enabled ? 'active' : ''}" id="pip-btn-danmaku" title="切换弹幕">弹幕</button>
-          <button class="pip-btn ${this.subtitleEngine?.enabled ? 'active' : ''}" id="pip-btn-subs" title="切换字幕">字幕</button>
+          <button class="pip-btn ${this.subtitleEngine?.supported === false ? 'disabled' : (this.subtitleEngine?.enabled ? 'active' : '')}" id="pip-btn-subs" title="${this.subtitleEngine?.supported === false ? '该直播无字幕' : '切换字幕'}">字幕</button>
           <button class="pip-btn" id="pip-btn-catchup" title="一键追帧">追帧</button>
           <button class="pip-btn pip-btn-retrieve" id="pip-btn-retrieve" title="收回至主工作台窗口">收回</button>
         </div>
@@ -2513,11 +2871,8 @@ class StreamSlot {
       btnSubs.addEventListener('click', () => {
         if (this.subtitleEngine) {
           this.subtitleEngine.toggle();
-          if (this.subtitleEngine.enabled) {
-            btnSubs.classList.add('active');
-          } else {
-            btnSubs.classList.remove('active');
-          }
+          btnSubs.classList.toggle('disabled', !this.subtitleEngine.supported);
+          btnSubs.classList.toggle('active', Boolean(this.subtitleEngine.supported && this.subtitleEngine.enabled));
         }
       });
 
@@ -2670,6 +3025,8 @@ class StreamSlot {
       this.toastTimer = null;
     }
     if (this.syncTimer) clearInterval(this.syncTimer);
+    this.stopCimeUhdCookieRefresh();
+    this.isCimeUhdMode = false;
     if (this.catchupCheckerTimer) clearInterval(this.catchupCheckerTimer);
     if (this.networkRetryTimer) {
       clearTimeout(this.networkRetryTimer);
@@ -2780,8 +3137,9 @@ class SlotManager {
     for (const id of this.slotOrder) {
       const slot = this.slots.get(id);
       if (slot && slot.currentStreamData) {
+        const { password: _pwd, fanTicket: _ftk, ...safeStreamData } = slot.currentStreamData;
         slotsData.push({
-          ...slot.currentStreamData,
+          ...safeStreamData,
           selectedCdn: slot.selectedCdn || 'default',
           safeCatchupDistance: slot.safeCatchupDistance || 2.0
         });
@@ -2938,8 +3296,9 @@ class SlotManager {
     for (const id of this.slotOrder) {
       const slot = this.slots.get(id);
       if (slot && slot.currentStreamData) {
+        const { password: _pwd, fanTicket: _ftk, ...safeStreamData } = slot.currentStreamData;
         state.push({
-          ...slot.currentStreamData,
+          ...safeStreamData,
           selectedCdn: slot.selectedCdn || 'default',
           safeCatchupDistance: slot.safeCatchupDistance || 2.0,
           scEnabled: slot.superChatEngine?.enabled !== false,
@@ -3514,6 +3873,7 @@ class RightDrawerManager {
 class AppHub {
   constructor() {
     this.slotManager = new SlotManager();
+    this.slotManager.app = this;
     this.followings = [];
     this.currentFilter = 'all';
     this.pollTimer = null;
@@ -3531,6 +3891,147 @@ class AppHub {
 
     this.initCardContextMenu();
     this.init();
+  }
+
+  promptRoomPassword(streamInfo = {}, errorMsg = '') {
+    const runPrompt = () => new Promise((resolve) => {
+      const modal = document.getElementById('modal-room-password');
+      const targetEl = document.getElementById('room-pwd-target');
+      const inputEl = document.getElementById('room-pwd-input');
+      const errorEl = document.getElementById('room-pwd-error');
+      const btnClose = document.getElementById('btn-close-room-pwd');
+      const btnCancel = document.getElementById('btn-cancel-room-pwd');
+      const btnSubmit = document.getElementById('btn-submit-room-pwd');
+
+      if (!modal || !inputEl) {
+        resolve(null);
+        return;
+      }
+
+      const targetLabel = streamInfo.streamer || streamInfo.channelId || '';
+      if (targetEl) {
+        targetEl.textContent = targetLabel;
+        targetEl.style.display = targetLabel ? 'block' : 'none';
+      }
+
+      inputEl.value = '';
+      if (errorEl) {
+        if (errorMsg) {
+          errorEl.textContent = errorMsg;
+          errorEl.style.display = 'block';
+        } else {
+          errorEl.textContent = '';
+          errorEl.style.display = 'none';
+        }
+      }
+
+      let settled = false;
+      const cleanup = (result) => {
+        if (settled) return;
+        settled = true;
+        btnSubmit?.removeEventListener('click', onSubmit);
+        btnCancel?.removeEventListener('click', onCancel);
+        btnClose?.removeEventListener('click', onCancel);
+        modal.removeEventListener('click', onBackdrop);
+        inputEl.removeEventListener('input', onInput);
+        inputEl.removeEventListener('keydown', onKeydown);
+        document.removeEventListener('keydown', onDocKeydown);
+        modal.style.display = 'none';
+        inputEl.value = '';
+        resolve(result);
+      };
+
+      const onSubmit = () => {
+        const val = inputEl.value;
+        if (!val) {
+          if (errorEl) {
+            errorEl.textContent = '请输入密码';
+            errorEl.style.display = 'block';
+          }
+          inputEl.focus();
+          return;
+        }
+        cleanup(val);
+      };
+
+      const onCancel = () => cleanup(null);
+      const onBackdrop = (e) => {
+        if (e.target === modal) cleanup(null);
+      };
+      const onInput = () => {
+        if (errorEl && errorEl.style.display !== 'none') {
+          errorEl.textContent = '';
+          errorEl.style.display = 'none';
+        }
+      };
+      const onKeydown = (e) => {
+        if (e.key === 'Enter' && !e.isComposing) {
+          e.preventDefault();
+          onSubmit();
+        }
+      };
+      const onDocKeydown = (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          cleanup(null);
+        }
+      };
+
+      btnSubmit?.addEventListener('click', onSubmit);
+      btnCancel?.addEventListener('click', onCancel);
+      btnClose?.addEventListener('click', onCancel);
+      modal.addEventListener('click', onBackdrop);
+      inputEl.addEventListener('input', onInput);
+      inputEl.addEventListener('keydown', onKeydown);
+      document.addEventListener('keydown', onDocKeydown);
+
+      modal.style.display = 'flex';
+      setTimeout(() => inputEl.focus(), 0);
+    });
+
+    const next = (this._passwordPromptQueue || Promise.resolve()).then(runPrompt, runPrompt);
+    this._passwordPromptQueue = next.catch(() => null);
+    return next;
+  }
+
+  async resolveStreamWithPassword(input, options = {}, targetInfo = {}) {
+    let password = typeof options.password === 'string' ? options.password : '';
+    while (true) {
+      const reqOptions = { ...options };
+      if (password) {
+        reqOptions.password = password;
+      } else {
+        delete reqOptions.password;
+      }
+
+      const res = await chrome.runtime.sendMessage({
+        action: 'RESOLVE_STREAM',
+        payload: { input, options: reqOptions }
+      });
+
+      if (res && res.success && res.data?.requiresPassword) {
+        const entered = await this.promptRoomPassword(
+          {
+            streamer: res.data.streamer || targetInfo.streamer || targetInfo.channelId || '',
+            channelId: res.data.channelId || targetInfo.channelId || '',
+            title: res.data.title || targetInfo.title || ''
+          },
+          res.data.passwordError ? (res.data.message || '密码错误，请重新输入') : ''
+        );
+        if (entered === null) {
+          return {
+            success: false,
+            cancelled: true,
+            error: '已取消输入密码',
+            data: res.data
+          };
+        }
+        password = entered;
+        continue;
+      }
+
+      return res;
+    }
   }
 
   initCardContextMenu() {
@@ -3565,6 +4066,21 @@ class AppHub {
     this.renderStreamerList();
   }
 
+  getOriginalStreamUrl(item) {
+    if (!item || !item.channelId) return '';
+    const cleanId = String(item.channelId).trim();
+    if (item.platform === 'cime') {
+      return `https://ci.me/@${encodeURIComponent(cleanId.replace(/^@/, ''))}`;
+    }
+    if (item.platform === 'chzzk') {
+      return item.isLive
+        ? `https://chzzk.naver.com/live/${encodeURIComponent(cleanId)}`
+        : `https://chzzk.naver.com/${encodeURIComponent(cleanId)}`;
+    }
+    const suffix = (item.isLive && item.broadNo) ? `/${encodeURIComponent(String(item.broadNo))}` : '';
+    return `https://play.sooplive.com/${encodeURIComponent(cleanId)}${suffix}`;
+  }
+
   showCardMenu(e, item, isDirectLinkOnly = false) {
     if (!this.contextMenu) return;
     const isPinned = this.isPinned(item);
@@ -3591,6 +4107,9 @@ class AppHub {
         <button class="menu-item-btn" data-action="play-new">
           <span>新窗口播放</span>
         </button>
+        <button class="menu-item-btn" data-action="open-origin">
+          <span>打开原直播间</span>
+        </button>
         <div class="menu-divider"></div>
       `;
     }
@@ -3598,7 +4117,7 @@ class AppHub {
     this.contextMenu.innerHTML = `${generalHtml}${cdnHtml}`;
 
     const menuWidth = 200;
-    const menuHeight = isDirectLinkOnly ? (cdns.length * 28 + 30) : (cdns.length * 28 + 100);
+    const menuHeight = isDirectLinkOnly ? (cdns.length * 28 + 30) : (cdns.length * 28 + 130);
     const x = Math.min(window.innerWidth - menuWidth - 10, Math.max(10, e.clientX));
     const y = Math.min(window.innerHeight - menuHeight - 10, Math.max(10, e.clientY));
     this.contextMenu.style.left = `${x}px`;
@@ -3615,22 +4134,27 @@ class AppHub {
         } else if (action === 'play-new') {
           const slot = this.slotManager.createSlot();
           slot.loadStream(item);
+        } else if (action === 'open-origin') {
+          const originUrl = this.getOriginalStreamUrl(item);
+          if (originUrl) {
+            window.open(originUrl, '_blank', 'noopener,noreferrer');
+          }
         } else if (action === 'copy-cdn') {
           const cdnKey = btn.dataset.cdn;
           const cdnObj = cdns.find((c) => c.key === cdnKey);
           try {
-            const res = await chrome.runtime.sendMessage({
-              action: 'RESOLVE_STREAM',
-              payload: {
-                input: `${item.platform === 'cime' ? 'https://ci.me/@' : item.platform === 'chzzk' ? 'https://chzzk.naver.com/live/' : 'https://play.sooplive.com/'}${item.channelId}`,
-                options: { cdnPreference: cdnKey }
-              }
-            });
+            const resolveInput = `${item.platform === 'cime' ? 'https://ci.me/@' : item.platform === 'chzzk' ? 'https://chzzk.naver.com/live/' : 'https://play.sooplive.com/'}${item.channelId}`;
+            const res = await this.resolveStreamWithPassword(
+              resolveInput,
+              { broadNo: item.broadNo, cdnPreference: cdnKey },
+              item
+            );
+            if (res?.cancelled) return;
             if (res?.data?.streamUrl) {
               await navigator.clipboard.writeText(res.data.streamUrl);
               alert(`已复制 [${cdnObj?.name || cdnKey}] 直链到剪贴板！`);
             } else {
-              alert('获取直链失败: ' + (res?.error || '主播可能未开播'));
+              alert('获取直链失败: ' + (res?.error || res?.data?.message || '主播可能未开播'));
             }
           } catch (err) {
             alert('解析异常: ' + err.message);
@@ -3761,6 +4285,7 @@ class AppHub {
           }
         }
       } else if (changedKey === 'autoSubs' && slot.subtitleEngine) {
+        if (!slot.subtitleEngine.supported) continue;
         if (slot.subtitleEngine.enabled !== Boolean(prefs.autoSubs)) {
           if (slot.currentStreamData?.isLive) {
             slot.subtitleEngine.toggle();
@@ -3962,8 +4487,8 @@ class AppHub {
     chrome.runtime.sendMessage({ action: 'SYNC_FOLLOWINGS' }, (res) => {
       if (res && res.success && res.data) {
         const nextFollowings = this.mergeFollowingsWithFallback(res.data, res.details?.errors);
-        const oldSign = JSON.stringify(this.followings.map((f) => `${f.channelId}_${f.isLive}_${f.title}_${f.viewers}`));
-        const newSign = JSON.stringify(nextFollowings.map((f) => `${f.channelId}_${f.isLive}_${f.title}_${f.viewers}`));
+        const oldSign = JSON.stringify(this.followings.map((f) => `${f.channelId}_${f.isLive}_${f.title}_${f.viewers}_${Boolean(f.subscriptionOnly)}_${Boolean(f.isPassword)}_${Boolean(f.geoRestricted)}`));
+        const newSign = JSON.stringify(nextFollowings.map((f) => `${f.channelId}_${f.isLive}_${f.title}_${f.viewers}_${Boolean(f.subscriptionOnly)}_${Boolean(f.isPassword)}_${Boolean(f.geoRestricted)}`));
         this.followings = nextFollowings;
         if (oldSign !== newSign) {
           this.renderStreamerList();
@@ -4037,6 +4562,9 @@ class AppHub {
           <div class="info-row-top">
             <span class="platform-pill ${item.platform}">${item.platform.toUpperCase()}</span>
             ${this.isPinned(item) ? '<span class="pinned-tag" title="已置顶主播">置顶</span>' : ''}
+            ${item.isLive && item.subscriptionOnly ? '<span class="stream-restrict-tag sub-only" title="会员订阅限定直播">会员</span>' : ''}
+            ${item.isLive && item.isPassword ? '<span class="stream-restrict-tag pwd-only" title="需要密码访问">密码</span>' : ''}
+            ${item.isLive && item.geoRestricted ? '<span class="stream-restrict-tag geo-only" title="海外区域/版权受限直播">限区</span>' : ''}
             <span class="streamer-title-name">${item.streamer || item.channelId}</span>
             ${item.isLive ? `<span class="viewers-badge">${item.viewers ? item.viewers + ' 人' : '直播'}</span>` : ''}
           </div>
@@ -4082,7 +4610,7 @@ class AppHub {
 
   async handleCustomPlay(options = {}) {
     const text = this.customInput.value.trim();
-    if (!text) return;
+    if (!text) return null;
 
     let slot = this.slotManager.findAvailableSlot();
     if (!slot) {
@@ -4090,26 +4618,31 @@ class AppHub {
     }
     slot.showLoading('正在解析输入链接...');
 
-    return new Promise((resolve) => {
-      chrome.runtime.sendMessage(
-        { action: 'RESOLVE_STREAM', payload: { input: text } },
-        (res) => {
-          if (res && res.success && res.data?.isLive) {
-            slot.loadStream(res.data).then(() => {
-              if (options.mode === 'replay') {
-                setTimeout(() => slot.toggleCatchReplay(), 800);
-              }
-              resolve(slot);
-            });
-            this.customInput.value = '';
-          } else {
-            alert('解析失败: ' + (res?.error || res?.data?.message || '主播未开播'));
-            slot.hideLoading();
-            resolve(null);
-          }
+    try {
+      const res = await this.resolveStreamWithPassword(text, {});
+      if (res?.cancelled) {
+        slot.hideLoading();
+        if (!slot.currentStreamData && slot.guideComic) {
+          slot.guideComic.classList.remove('hidden');
         }
-      );
-    });
+        return null;
+      }
+      if (res && res.success && res.data?.isLive) {
+        await slot.loadStream(res.data);
+        this.customInput.value = '';
+        if (options.mode === 'replay') {
+          setTimeout(() => slot.toggleCatchReplay(), 800);
+        }
+        return slot;
+      }
+      alert('解析失败: ' + (res?.error || res?.data?.message || '主播未开播'));
+      slot.hideLoading();
+      return null;
+    } catch (err) {
+      alert('解析失败: ' + (err?.message || '网络异常'));
+      slot.hideLoading();
+      return null;
+    }
   }
 
   parseUrlParams() {
@@ -4162,7 +4695,7 @@ class AppHub {
         subtitleFontSize: subSize,
         subtitleMode: subMode
       }).then(() => {
-        if (subsEnabled && slot.subtitleEngine) {
+        if (subsEnabled && slot.subtitleEngine && slot.subtitleEngine.isStreamSubtitleSupported(slot.currentStreamData)) {
           slot.subtitleEngine.enabled = true;
           slot.subtitleEngine.setPrimaryLang(subP);
           slot.subtitleEngine.setSecondaryLang(subS);

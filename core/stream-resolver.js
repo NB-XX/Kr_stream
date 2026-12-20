@@ -214,12 +214,15 @@ export class StreamResolver {
    */
   static async resolveSoop(channelId, options = {}) {
     const cleanId = channelId.trim();
+    const pwd = typeof options.password === 'string' ? options.password : '';
 
     // 先通过 Station API 快速确认开播状态与广播编号 (防超时)
     let bnoFromStation = options.broadNo || '';
     let titleFromStation = '';
     let streamerFromStation = cleanId;
     let btimeFromStation = 0;
+    let subscriptionOnlyFromStation = false;
+    let isPasswordFromStation = false;
 
     try {
       const stRes = await fetch(`https://chapi.sooplive.co.kr/api/${cleanId}/station`, {
@@ -235,6 +238,8 @@ export class StreamResolver {
         if (stData.broad?.broad_no) {
           bnoFromStation = String(stData.broad.broad_no);
           titleFromStation = stData.broad.broad_title || '';
+          subscriptionOnlyFromStation = Number(stData.broad.subscription_only || 0) > 0;
+          isPasswordFromStation = Boolean(stData.broad.is_password);
         } else if (!stData.broad && !options.broadNo) {
           return {
             platform: 'soop',
@@ -260,6 +265,7 @@ export class StreamResolver {
     ];
 
     let channel = null;
+    let activeEndpoint = endpoints[0];
     let lastErr = null;
 
     for (const ep of endpoints) {
@@ -268,7 +274,7 @@ export class StreamResolver {
           bid: cleanId,
           bno: bnoFromStation,
           type: 'live',
-          pwd: '',
+          pwd: pwd,
           player_type: 'html5',
           stream_type: 'common',
           quality: 'original',
@@ -292,6 +298,7 @@ export class StreamResolver {
         if (data1?.CHANNEL) {
           if (data1.CHANNEL.RESULT === 1) {
             channel = data1.CHANNEL;
+            activeEndpoint = ep;
             break;
           } else if (data1.CHANNEL.RESULT === -2) {
             // 遭遇海外地区限制，仅针对此房间使用韩国节点 IP 进行破限重试
@@ -303,7 +310,7 @@ export class StreamResolver {
                   bid: cleanId,
                   bno: bnoFromStation,
                   type: 'live',
-                  pwd: '',
+                  pwd: pwd,
                   player_type: 'html5',
                   stream_type: 'common',
                   quality: 'HD',
@@ -330,6 +337,7 @@ export class StreamResolver {
                 const dataKr = await resKr.json();
                 if (dataKr?.CHANNEL?.RESULT === 1) {
                   channel = dataKr.CHANNEL;
+                  activeEndpoint = ep;
                   break;
                 }
               } catch (_) {}
@@ -337,6 +345,7 @@ export class StreamResolver {
             if (channel) break;
           } else {
             channel = data1.CHANNEL;
+            activeEndpoint = ep;
             break;
           }
         }
@@ -350,7 +359,33 @@ export class StreamResolver {
     }
 
     if (channel.RESULT !== 1) {
+      if (channel.RESULT === -14) {
+        return {
+          platform: 'soop',
+          channelId: cleanId,
+          streamer: channel.BJNICK || streamerFromStation,
+          title: channel.TITLE || titleFromStation,
+          isLive: false,
+          subscriptionOnly: true,
+          message: '该直播为会员订阅限定直播'
+        };
+      }
       if (channel.RESULT === -6) {
+        if (channel.BPWD === 'Y' || isPasswordFromStation || pwd) {
+          return {
+            platform: 'soop',
+            channelId: cleanId,
+            broadNo: bnoFromStation,
+            bno: bnoFromStation,
+            streamer: channel.BJNICK || streamerFromStation,
+            title: channel.TITLE || titleFromStation,
+            isLive: false,
+            isPassword: true,
+            requiresPassword: true,
+            passwordError: Boolean(pwd),
+            message: pwd ? '密码错误，请重新输入' : '该直播间需要密码访问'
+          };
+        }
         throw new Error('该 SOOP 直播需要登录或有年龄/订阅限制，请在浏览器中登录 SOOP 账号后重试');
       }
       if (channel.RESULT === -2) {
@@ -371,6 +406,23 @@ export class StreamResolver {
     const title = channel.TITLE || titleFromStation;
     const rmd = channel.RMD || 'https://livestream-manager.sooplive.com';
     const btime = parseInt(channel.BTIME || '0', 10);
+    const isPasswordRoom = Boolean(channel.BPWD === 'Y' || isPasswordFromStation);
+
+    if (isPasswordRoom && !pwd) {
+      return {
+        platform: 'soop',
+        channelId: cleanId,
+        broadNo: bno,
+        bno: bno,
+        streamer: bjNick,
+        title: title,
+        isLive: false,
+        isPassword: true,
+        requiresPassword: true,
+        passwordError: false,
+        message: '该直播间需要密码访问'
+      };
+    }
 
     // 检测主播是否支持 1440p (QHD / 2560x1440)
     const is1440p = Boolean(
@@ -398,75 +450,102 @@ export class StreamResolver {
     let webAid = null;
 
     // 2.1 优先请求全局 Web AID (无韩国 IP 污染，SOOP 分配 GCP CDN 全清晰度权限)
-    try {
-      const aidEp = endpoints[0];
-      const body2 = new URLSearchParams({
-        bid: cleanId,
-        bno: bno,
-        type: 'aid',
-        pwd: '',
-        player_type: 'html5',
-        stream_type: 'common',
-        quality: 'original',
-        mode: 'landing',
-        from_api: '0',
-        is_revive: 'false'
-      });
-
-      const res2 = await fetch(aidEp, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Origin': 'https://play.sooplive.com',
-          'Referer': `https://play.sooplive.com/${cleanId}`
-        },
-        body: body2.toString(),
-        credentials: 'omit'
-      });
-
-      const data2 = await res2.json().catch(() => null);
-      webAid = data2?.CHANNEL?.AID;
-    } catch (_) {}
-
-    // 2.2 同时/备用请求 OTT/Chromecast 鉴权 Key
-    const watchEndpoints = [
-      'https://api.m.sooplive.com/broad/a/watch',
-      'https://api.m.sooplive.co.kr/broad/a/watch'
-    ];
-
-    for (const wep of watchEndpoints) {
+    const aidEndpoints = [activeEndpoint, ...endpoints.filter((ep) => ep !== activeEndpoint)];
+    for (const aidEp of aidEndpoints) {
       try {
-        const watchBody = new URLSearchParams({
-          broad_no: bno,
-          bj_id: cleanId,
+        const body2 = new URLSearchParams({
+          bid: cleanId,
+          bno: bno,
           type: 'aid',
+          pwd: pwd,
+          player_type: 'html5',
           stream_type: 'common',
-          quality: 'original'
+          quality: 'original',
+          mode: 'landing',
+          from_api: '0',
+          is_revive: 'false'
         });
-        const resWatch = await fetch(wep, {
+
+        const res2 = await fetch(aidEp, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded',
             'Origin': 'https://play.sooplive.com',
-            'Referer': `https://play.sooplive.com/${cleanId}`,
-            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15'
+            'Referer': `https://play.sooplive.com/${cleanId}`
           },
-          body: watchBody.toString(),
+          body: body2.toString(),
           credentials: 'omit'
         });
-        if (resWatch.ok) {
-          const wdata = await resWatch.json().catch(() => null);
-          const key = wdata?.data?.chromecast_authentication_key || wdata?.data?.hls_authentication_key;
-          if (key) {
-            ccAuth = key;
-            break;
-          }
+
+        const data2 = await res2.json().catch(() => null);
+        if (data2?.CHANNEL?.RESULT === 1 && data2?.CHANNEL?.AID) {
+          webAid = data2.CHANNEL.AID;
+          break;
         }
       } catch (_) {}
     }
 
+    // 2.2 若 Web AID 未获取到，备用请求 OTT/Chromecast 鉴权 Key
+    if (!webAid) {
+      const watchEndpoints = [
+        'https://api.m.sooplive.com/broad/a/watch',
+        'https://api.m.sooplive.co.kr/broad/a/watch'
+      ];
+
+      for (const wep of watchEndpoints) {
+        try {
+          const watchParams = {
+            broad_no: bno,
+            bj_id: cleanId,
+            type: 'aid',
+            stream_type: 'common',
+            quality: 'original'
+          };
+          if (pwd) {
+            watchParams.broad_pwd = pwd;
+            watchParams.pwd = pwd;
+          }
+          const watchBody = new URLSearchParams(watchParams);
+          const resWatch = await fetch(wep, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              'Origin': 'https://play.sooplive.com',
+              'Referer': `https://play.sooplive.com/${cleanId}`,
+              'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15'
+            },
+            body: watchBody.toString(),
+            credentials: 'omit'
+          });
+          if (resWatch.ok) {
+            const wdata = await resWatch.json().catch(() => null);
+            const key = wdata?.data?.chromecast_authentication_key || wdata?.data?.hls_authentication_key;
+            if (key) {
+              ccAuth = key;
+              break;
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
     aid = webAid || ccAuth;
     if (!aid) {
+      if (isPasswordRoom || Boolean(pwd)) {
+        return {
+          platform: 'soop',
+          channelId: cleanId,
+          broadNo: bno,
+          bno: bno,
+          streamer: bjNick,
+          title: title,
+          isLive: false,
+          isPassword: true,
+          requiresPassword: true,
+          passwordError: Boolean(pwd),
+          message: pwd ? '密码错误，请重新输入' : '该直播间需要密码访问'
+        };
+      }
       throw new Error('未能获取 SOOP 播放凭证 AID');
     }
 
@@ -552,6 +631,10 @@ export class StreamResolver {
       chatPort: channel.CHPT ? parseInt(channel.CHPT, 10) : 8040,
       chatNo: channel.CHATNO || '',
       isSubtitle: !!channel.IS_SUBTITLE || !!channel.SUBTITLE_FLAG,
+      subscriptionOnly: Boolean(subscriptionOnlyFromStation || Number(channel.P_MIN_TIER || 0) > 0),
+      isPassword: isPasswordRoom,
+      fanTicket: channel.FTK || '',
+      password: pwd || '',
       thumbnail: `https://liveimg.sooplive.co.kr/m/${bno}`,
       category: category,
       cateNo: cateNo,
@@ -850,6 +933,8 @@ export class StreamResolver {
       title: title,
       isLive: true,
       hasTimeMachine: hasTimeMachine,
+      isSubtitle: false,
+      subtitlesSupported: false,
       streamUrl: finalStreamUrl,
       originalStreamUrl: streamUrl,
       selectedCdn: prefCdn,
@@ -863,6 +948,81 @@ export class StreamResolver {
   }
 
   /**
+   * 解析 HLS Master Playlist 中的多码率清晰度变体 (#EXT-X-STREAM-INF)
+   * 同高度去重保留最高码率，按高度降序排列
+   */
+  static parseHlsVariants(m3u8Text) {
+    if (!m3u8Text || typeof m3u8Text !== 'string') return [];
+    const byHeight = new Map();
+    const lines = m3u8Text.split(/\r?\n/);
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
+      const attrs = line.slice('#EXT-X-STREAM-INF:'.length);
+      const resMatch = attrs.match(/RESOLUTION=(\d+)x(\d+)/i);
+      if (!resMatch) continue;
+      const width = parseInt(resMatch[1], 10);
+      const height = parseInt(resMatch[2], 10);
+      if (!height || height <= 0) continue;
+
+      const bwMatch = attrs.match(/(?:^|,)BANDWIDTH=(\d+)/i);
+      const bitrate = bwMatch ? parseInt(bwMatch[1], 10) : 0;
+      const fpsMatch = attrs.match(/FRAME-RATE=([0-9.]+)/i);
+      const frameRate = fpsMatch ? Math.round(parseFloat(fpsMatch[1])) : 0;
+
+      const prev = byHeight.get(height);
+      if (!prev || bitrate > prev.bitrate) {
+        byHeight.set(height, { width, height, bitrate, frameRate });
+      }
+    }
+
+    return [...byHeight.values()].sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate));
+  }
+
+  /**
+   * 申请或续期 CI.ME 4K UHD 播放签名 Cookie (POST /api/app/streams/sign-cookie)
+   */
+  static async signCimeUhdCookie(channelId) {
+    const cleanChannelId = String(channelId ?? '').trim();
+    if (!cleanChannelId) {
+      throw new Error('缺少 CI.ME 频道 ID');
+    }
+
+    await AccountManager.setupAllDynamicRules().catch(() => {});
+
+    const res = await fetch('https://ci.me/api/app/streams/sign-cookie', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Origin': 'https://ci.me',
+        'Referer': 'https://ci.me/',
+        'Accept': 'application/json'
+      },
+      credentials: 'include',
+      body: JSON.stringify({
+        type: 'UHD',
+        channelId: cleanChannelId
+      })
+    });
+
+    if (!res.ok) {
+      throw new Error(`CI.ME 4K 鉴权失败: HTTP ${res.status}`);
+    }
+
+    const json = await res.json().catch(() => null);
+    if (!json || json.code !== 200 || !json.data) {
+      throw new Error(`CI.ME 4K 鉴权异常: code ${json?.code ?? 'unknown'}`);
+    }
+
+    return {
+      cookiePath: json.data.cookiePath || '',
+      expiresAt: json.data.expiresAt || '',
+      refreshAfterSec: Number(json.data.refreshAfterSec) || 0
+    };
+  }
+
+  /**
    * ==========================================
    * 3. CI.ME (씨미) 直播解析
    * ==========================================
@@ -870,6 +1030,8 @@ export class StreamResolver {
   static async resolveCime(slug, options = {}) {
     const cleanSlug = slug.replace(/^@/, '').trim();
     const liveApiUrl = `https://ci.me/api/app/channels/${cleanSlug}/live`;
+
+    await AccountManager.setupAllDynamicRules().catch(() => {});
 
     const res = await fetch(liveApiUrl, {
       headers: {
@@ -911,17 +1073,49 @@ export class StreamResolver {
     const prefCdn = options.cdnPreference || 'default';
     const finalStreamUrl = this.applyCdn(streamUrl, 'cime', prefCdn);
 
+    const cimeChannelId = liveData.channel?.id != null ? String(liveData.channel.id) : '';
+    const uhdStreamUrl = liveData.playback?.urlUhd || '';
+    const uhdActive = Boolean(liveData.playback?.uhdActive);
+    const canWatchUhd = Boolean(liveData.playback?.canWatchUhd);
+    const uhdFps = liveData.playback?.uhdFps ?? null;
+
+    let subtitlesSupported = liveData.channel?.canLiveCaption !== undefined
+      ? Boolean(liveData.channel.canLiveCaption)
+      : true;
+    try {
+      const modeRes = await fetch(`https://ci.me/api/app/channels/${cleanSlug}/live-mode`, {
+        headers: {
+          'Origin': 'https://ci.me',
+          'Referer': 'https://ci.me/',
+          'Accept': 'application/json'
+        },
+        credentials: 'include'
+      });
+      if (modeRes.ok) {
+        const modeJson = await modeRes.json().catch(() => null);
+        if (modeJson?.code === 200 && modeJson?.data) {
+          subtitlesSupported = Boolean(modeJson.data.canLiveCaption && modeJson.data.captionAvailable !== false);
+        }
+      }
+    } catch (_) {}
+
     return {
       platform: 'cime',
       channelId: cleanSlug,
+      cimeChannelId,
       streamer: liveData.channel?.name || cleanSlug,
       title: liveData.title || '',
       isLive: true,
       streamUrl: finalStreamUrl,
       originalStreamUrl: streamUrl,
+      uhdStreamUrl,
+      uhdActive,
+      canWatchUhd,
+      uhdFps,
       selectedCdn: prefCdn,
       availableCdns: PLATFORM_CDNS.cime,
-      subtitlesSupported: true,
+      isSubtitle: subtitlesSupported,
+      subtitlesSupported: subtitlesSupported,
       viewers: liveData.curViewerCnt || 0,
       category: liveData.category?.name || 'Live',
       openTime: liveData.openedAt ? new Date(liveData.openedAt).getTime() : (liveData.startedAt ? new Date(liveData.startedAt).getTime() : (liveData.createdAt ? new Date(liveData.createdAt).getTime() : 0)),

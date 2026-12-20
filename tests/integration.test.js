@@ -599,6 +599,978 @@ async function runTests() {
   assert.strictEqual(parts[6], '268501024|425984', 'Bitflag field must stay at index 6');
   console.log('  Pass: Short name, responsive subtitle offset, preferences modal, and SOOP packet slicing fix verified.');
 
+  console.log('[Test 22] Subtitle Disabled State (Chzzk / Unsupported CI.ME) & Sidebar Subscription/Password Badges');
+  // 1. SubtitleEngine disabled state and toast verification
+  const createMockBtn = () => {
+    const classes = new Set();
+    const attrs = new Map();
+    return {
+      title: '',
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          if (force === undefined ? !classes.has(c) : force) classes.add(c);
+          else classes.delete(c);
+        }
+      },
+      setAttribute(k, v) { attrs.set(k, v); },
+      removeAttribute(k) { attrs.delete(k); },
+      getAttribute(k) { return attrs.get(k); },
+      addEventListener() {},
+      contains() { return false; }
+    };
+  };
+
+  const toasts = [];
+  const chzzkBtn = createMockBtn();
+  const chzzkSlot = {
+    slotId: 'sub-test-1',
+    currentStreamData: { platform: 'chzzk', channelId: 'ch1', isLive: true, subtitlesSupported: false },
+    dom: { querySelector: () => null },
+    showToast(msg) { toasts.push(msg); }
+  };
+  const chzzkSubEngine = new SubtitleEngine(chzzkSlot);
+  chzzkSubEngine.btnEl = chzzkBtn;
+  chzzkSubEngine.setSupported(chzzkSubEngine.isStreamSubtitleSupported(chzzkSlot.currentStreamData));
+  assert.strictEqual(chzzkSubEngine.supported, false, 'Chzzk subtitles must not be supported');
+  assert.strictEqual(chzzkBtn.classList.contains('disabled'), true, 'Chzzk subtitle button must have .disabled class');
+  assert.strictEqual(chzzkBtn.classList.contains('active'), false, 'Chzzk subtitle button must not be active');
+
+  chzzkSubEngine.toggle();
+  assert.strictEqual(chzzkSubEngine.enabled, false, 'Clicking disabled subtitle button must keep subtitles disabled');
+  assert.strictEqual(toasts[toasts.length - 1], '该直播无字幕', 'Clicking disabled subtitle button must show 该直播无字幕 toast');
+
+  chzzkSubEngine.toggleSettingsMenu({});
+  assert.strictEqual(toasts.length, 2, 'Right-clicking disabled subtitle button must show toast instead of settings menu');
+  assert.strictEqual(toasts[1], '该直播无字幕');
+
+  // 2. CI.ME subtitle check via live-captions endpoint (code 400 -> unsupported)
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('live-captions/nocaption_slug')) {
+        return { ok: true, status: 200, json: async () => ({ code: 400, data: null }) };
+      }
+      if (String(url).includes('ci.me/api/app/channels/nocaption_slug/live-mode')) {
+        return { ok: true, status: 200, json: async () => ({ code: 200, data: { canLiveCaption: false, captionAvailable: false } }) };
+      }
+      if (String(url).includes('ci.me/api/app/channels/nocaption_slug/live')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 200,
+            data: {
+              state: 'ACTIVE',
+              title: 'No Caption Stream',
+              playback: { url: 'https://example.com/live.m3u8' },
+              channel: { name: 'Streamer', canLiveCaption: false }
+            }
+          })
+        };
+      }
+      throw new Error('Unexpected fetch URL in test: ' + url);
+    };
+
+    const resolvedCime = await StreamResolver.resolveCime('nocaption_slug');
+    assert.strictEqual(resolvedCime.subtitlesSupported, false, 'CI.ME resolver must mark subtitlesSupported=false when captions are unavailable');
+
+    const cimeToasts = [];
+    const cimeBtn = createMockBtn();
+    const cimeSlot = {
+      slotId: 'sub-test-2',
+      currentStreamData: { platform: 'cime', channelId: 'nocaption_slug', isLive: true },
+      dom: { querySelector: () => null },
+      showToast(msg) { cimeToasts.push(msg); }
+    };
+    const cimeSubEngine = new SubtitleEngine(cimeSlot);
+    cimeSubEngine.btnEl = cimeBtn;
+    const isCimeSupported = await cimeSubEngine.checkStreamSupport(cimeSlot.currentStreamData);
+    assert.strictEqual(isCimeSupported, false, 'checkStreamSupport must disable subtitles when live-captions returns code 400');
+    assert.strictEqual(cimeBtn.classList.contains('disabled'), true, 'CI.ME unsupported subtitle button must have .disabled class');
+    cimeSubEngine.toggle();
+    assert.strictEqual(cimeToasts[0], '该直播无字幕');
+
+    // 3. SOOP following extraction with 1-element array broad_info & station enrichment
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('preferbjOnLnbController.php')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            RESULT: 1,
+            DATA: {
+              streamer_list: [
+                { user_id: 'jingburger1', user_nick: '징버거', broad_no: '298781415', broad_title: '会员台', is_password: '0', view_cnt: '100' },
+                { user_id: 'mis2012', user_nick: '미스', broad_no: '298681785', broad_title: '密码台', is_password: '1', view_cnt: '50' }
+              ]
+            }
+          })
+        };
+      }
+      if (s.includes('myapi.sooplive.com/api/favorite')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              {
+                user_id: 'jingburger1',
+                broad_info: [{ broad_no: 298781415, subscription_only: 2, is_password: false, is_subtitle: true, broad_start: '2026-11-22 16:44' }]
+              }
+            ]
+          })
+        };
+      }
+      if (s.includes('chapi.sooplive.com/api/mis2012/station')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            broad: { broad_no: 298681785, subscription_only: 0, is_password: true }
+          })
+        };
+      }
+      return { ok: false, status: 404, json: async () => null };
+    };
+
+    const soopFollowings = await AccountManager.fetchSoopFollowings();
+    const subItem = soopFollowings.find((x) => x.channelId === 'jingburger1');
+    const pwdItem = soopFollowings.find((x) => x.channelId === 'mis2012');
+    assert.strictEqual(subItem.subscriptionOnly, true, 'SOOP following item from favorite array broad_info must detect subscriptionOnly=true');
+    assert.strictEqual(subItem.isPassword, false);
+    assert.strictEqual(pwdItem.isPassword, true, 'SOOP following item with is_password must detect isPassword=true');
+    assert.strictEqual(pwdItem.subscriptionOnly, false);
+
+    // 4. resolveSoop handling RESULT -14 (subscriber-only) and BPWD: 'Y' (password)
+    globalThis.fetch = async (url, init) => {
+      const s = String(url);
+      if (s.includes('chapi.sooplive.co.kr/api/jingburger1/station')) {
+        return { ok: true, status: 200, json: async () => ({ station: { user_nick: '징버거' }, broad: { broad_no: 298781415, broad_title: 'Sub Stream', subscription_only: 2, is_password: false } }) };
+      }
+      if (s.includes('player_live_api.php?bjid=jingburger1')) {
+        return { ok: true, status: 200, json: async () => ({ CHANNEL: { RESULT: -14, P_MIN_TIER: '2' } }) };
+      }
+      if (s.includes('chapi.sooplive.co.kr/api/mis2012/station')) {
+        return { ok: true, status: 200, json: async () => ({ station: { user_nick: '미스' }, broad: { broad_no: 298681785, broad_title: 'Pwd Stream', subscription_only: 0, is_password: true } }) };
+      }
+      if (s.includes('player_live_api.php?bjid=mis2012')) {
+        const body = String(init?.body || '');
+        if (body.includes('type=aid')) {
+          return { ok: true, status: 200, json: async () => ({ CHANNEL: { RESULT: -6 } }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ CHANNEL: { RESULT: 1, BPWD: 'Y', BNO: '298681785', BJNICK: '미스', TITLE: 'Pwd Stream' } }) };
+      }
+      return { ok: false, status: 404, json: async () => null };
+    };
+
+    const resSubOnly = await StreamResolver.resolveSoop('jingburger1');
+    assert.strictEqual(resSubOnly.isLive, false);
+    assert.strictEqual(resSubOnly.subscriptionOnly, true);
+    assert(resSubOnly.message.includes('会员订阅限定'), 'resolveSoop must report subscriber-only restriction clearly');
+
+    const resPwdOnly = await StreamResolver.resolveSoop('mis2012');
+    assert.strictEqual(resPwdOnly.isLive, false);
+    assert.strictEqual(resPwdOnly.isPassword, true);
+    assert(resPwdOnly.message.includes('密码'), 'resolveSoop must report password-protected stream clearly');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 5. Verify UI badges and disabled CSS rules
+  const updatedPlayerJs = fs.readFileSync('player/player.js', 'utf8');
+  const updatedCss = fs.readFileSync('player/player.css', 'utf8');
+  assert(updatedPlayerJs.includes('stream-restrict-tag sub-only') && updatedPlayerJs.includes('>会员<'), 'Sidebar must render 会员 tag for subscriber-only streams');
+  assert(updatedPlayerJs.includes('stream-restrict-tag pwd-only') && updatedPlayerJs.includes('>密码<'), 'Sidebar must render 密码 tag for password-protected streams');
+  assert(updatedCss.includes('.btn-subs.disabled') && updatedCss.includes('cursor: not-allowed'), 'player.css must grey out disabled subtitle button');
+  assert(updatedCss.includes('.stream-restrict-tag.sub-only') && updatedCss.includes('.stream-restrict-tag.pwd-only'), 'player.css must style sub-only and pwd-only sidebar tags');
+
+  const cimeNoCapParsed = AccountManager.parseCimeChannelItem({
+    channel: { slug: 'c1', name: 'C1', isLive: true, canLiveCaption: false },
+    live: { id: 'l1', state: 'ACTIVE', viewAccess: { type: 'SUBSCRIBER_ONLY', minTier: 1 } }
+  });
+  assert.strictEqual(cimeNoCapParsed.subtitlesSupported, false, 'CI.ME item with canLiveCaption=false must set subtitlesSupported=false');
+  assert.strictEqual(cimeNoCapParsed.subscriptionOnly, true, 'CI.ME item with viewAccess SUBSCRIBER_ONLY must set subscriptionOnly=true');
+  console.log('  Pass: Subtitle disabled state, 该直播无字幕 toast, and sidebar subscription/password markers verified.');
+
+  console.log('[Test 23] SOOP Donation Message Pairing (0018/0005, 0087, 0105, 0121) & Open Original Room Context Menu');
+  const origDoc = globalThis.document;
+  try {
+    const createMockEl = (tag = 'div') => {
+      const classes = new Set();
+      const el = {
+        tagName: tag.toUpperCase(),
+        className: '',
+        classList: {
+          add(c) { classes.add(c); },
+          remove(c) { classes.delete(c); },
+          contains(c) { return classes.has(c); },
+          toggle(c, force) {
+            if (force === undefined ? !classes.has(c) : force) classes.add(c);
+            else classes.delete(c);
+          }
+        },
+        dataset: {},
+        style: {},
+        children: [],
+        _textContent: '',
+        _innerHTML: '',
+        set textContent(v) { this._textContent = String(v); },
+        get textContent() { return this._textContent; },
+        set innerHTML(v) { this._innerHTML = String(v); },
+        get innerHTML() { return this._innerHTML; },
+        appendChild(child) { this.children.push(child); return child; },
+        remove() {},
+        querySelector(sel) {
+          if (sel === '.yt-sc-body') {
+            return this.children.find((c) => c.className?.includes('yt-sc-body')) || null;
+          }
+          if (sel === '.yt-sc-msg') {
+            return this.children.find((c) => c.className?.includes('yt-sc-msg')) || null;
+          }
+          if (sel === '.yt-sc-close') return null;
+          return null;
+        },
+        querySelectorAll(sel) {
+          if (sel === '.yt-sc-card') {
+            return this.children.filter((c) => c.className?.includes('yt-sc-card'));
+          }
+          return [];
+        },
+        addEventListener() {}
+      };
+      return el;
+    };
+    globalThis.document = {
+      createElement: (tag) => createMockEl(tag),
+      body: createMockEl('body'),
+      addEventListener() {},
+      removeEventListener() {}
+    };
+
+    const pairedScEngine = new SuperChatEngine({ slotId: 'sc-pair', dom: null, currentStreamData: { platform: 'soop' } });
+    pairedScEngine.enabled = true;
+    const mockListEl = createMockEl('div');
+    const mockSubAreaEl = createMockEl('div');
+    const mockOverlayEl = createMockEl('div');
+    mockOverlayEl.querySelectorAll = (sel) => (sel === '.yt-sc-card' ? [...mockSubAreaEl.children, ...mockListEl.children] : []);
+    pairedScEngine.overlayEl = mockOverlayEl;
+    pairedScEngine.subAreaEl = mockSubAreaEl;
+    pairedScEngine.scListEl = mockListEl;
+
+    const pairingSlot = {
+      slotId: 'pair-1',
+      currentStreamData: { platform: 'soop', channelId: 'jingburger1', isLive: true },
+      dom: { querySelector: () => null },
+      superChatEngine: pairedScEngine,
+      subtitleEngine: { enabled: false },
+      manager: { saveState() {} }
+    };
+    const pairingDanmaku = new DanmakuEngine(pairingSlot);
+    pairingDanmaku.enabled = true;
+    const dmAdded = [];
+    pairingDanmaku.addDanmaku = (text, user) => dmAdded.push({ text, user });
+
+    // Simulate 0018 balloon packet followed by 0005 chat message from donor123(2)
+    const balloonPayload = `${S}jingburger1${S}donor123${S}金主欧巴${S}100${S}1${S}${S}${S}jingburger1_100${S}0${S}0${S}${S}${S}ko_KR${S}1${S}`;
+    pairingDanmaku.processSoopDataOpcode('0018', balloonPayload, 'jingburger1');
+    assert.strictEqual(pairedScEngine.history.length, 1, '0018 balloon must create SC history record');
+    assert.strictEqual(pairedScEngine.history[0].message, '', 'Initial 0018 record has empty message');
+    assert.strictEqual(mockListEl.children.length, 1, 'Floating SC card must be mounted');
+
+    const followUpChatPayload = `${S}加油支持！今天也冲鸭${S}donor123(2)${S}0${S}0${S}2${S}金主欧巴${S}0|425984${S}3${S}${S}${S}3${S}`;
+    pairingDanmaku.processSoopDataOpcode('0005', followUpChatPayload, 'jingburger1');
+    assert.strictEqual(pairedScEngine.history[0].message, '加油支持！今天也冲鸭', 'Follow-up 0005 chat from same donor must populate SOOP SC message');
+    const mountedCard = mockListEl.children[0];
+    const mountedBody = mountedCard.querySelector('.yt-sc-body');
+    assert(mountedBody, 'Mounted floating card must receive .yt-sc-body');
+    const mountedMsg = mountedBody.querySelector('.yt-sc-msg');
+    assert(mountedMsg && mountedMsg.textContent === '加油支持！今天也冲鸭', 'Mounted floating card must render paired SC message text');
+
+    // Simulate 0087 adcon balloon carrying direct message
+    const adconPayload = `${S}3650${S}jingburger1${S}ad_user${S}广告粉${S}广告加油文本${S}${S}标题${S}//example.com/ad.png${S}${S}50${S}`;
+    pairingDanmaku.processSoopDataOpcode('0087', adconPayload, 'jingburger1');
+    assert.strictEqual(pairedScEngine.history[0].message, '广告加油文本', '0087 adcon donation must preserve message text');
+    assert.strictEqual(pairedScEngine.history[0].amount, 50);
+
+    // Simulate 0121 mission balloon carrying title
+    const missionJson = JSON.stringify({
+      type: 'CHALLENGE_GIFT',
+      user_id: 'mission_user',
+      user_nick: '任务金主',
+      gift_count: 500,
+      title: '挑战零失误通关'
+    });
+    pairingDanmaku.processSoopDataOpcode('0121', `${S}${missionJson}${S}`, 'jingburger1');
+    assert.strictEqual(pairedScEngine.history[0].message, '挑战零失误通关', '0121 mission donation must extract mission title');
+    assert.strictEqual(pairedScEngine.history[0].amount, 500);
+    pairedScEngine.destroy();
+  } finally {
+    globalThis.document = origDoc;
+  }
+
+  // Verify sidebar context menu open-origin option & URL resolution
+  assert(updatedPlayerJs.includes('data-action="open-origin"') && updatedPlayerJs.includes('打开原直播间'), 'Sidebar card context menu must include 打开原直播间 action');
+  assert(updatedPlayerJs.includes('getOriginalStreamUrl'), 'AppHub must implement getOriginalStreamUrl');
+  assert(updatedPlayerJs.includes('window.open(originUrl, \'_blank\', \'noopener,noreferrer\')'), 'Context menu open-origin action must open original room URL in a new tab');
+  console.log('  Pass: SOOP SC donation message pairing and sidebar open-origin menu verified.');
+
+  console.log('[Test 24] Chzzk Hidden-Amount (payAmount=0) & Donation Subtype Parsing');
+  const chzzkScEngine = new SuperChatEngine({ slotId: 'chzzk-sc', dom: null, currentStreamData: { platform: 'chzzk' } });
+  const chzzkDmEngine = new DanmakuEngine({
+    slotId: 'chzzk-dm',
+    currentStreamData: { platform: 'chzzk', channelId: '2299fad4bebb504b0978e1ec08b2f7d3', isLive: true },
+    dom: { querySelector: () => null },
+    superChatEngine: chzzkScEngine,
+    subtitleEngine: { enabled: false },
+    manager: { saveState() {} }
+  });
+
+  // 1. Real Chzzk payload with streamer amount hiding (payAmount: 0, continuousDonationDays: 13)
+  chzzkDmEngine.processChzzkSuperChatItem({
+    uid: '12bf36957de43dfa676ee069dbb1c8b3',
+    msg: '어흐ㅡㅡ 이거지',
+    msgTypeCode: 10,
+    profile: JSON.stringify({ nickname: '별난B', profileImageUrl: '' }),
+    extras: JSON.stringify({
+      donationId: '3ArxLq581nmluZQdzmGna2VbjCE5u',
+      donationType: 'CHAT',
+      payAmount: 0,
+      continuousDonationDays: 13,
+      isAnonymous: false,
+      nickname: '별난B'
+    }),
+    ctime: 1795372067223
+  });
+  assert.strictEqual(chzzkScEngine.history.length, 1);
+  assert.strictEqual(chzzkScEngine.history[0].amountLabel, '치즈 후원 · 连续13天', 'Hidden payAmount=0 chat donation must display 치즈 후원 · 连续13天 instead of 0 치즈');
+  assert(!chzzkScEngine.history[0].amountLabel.includes('0 치즈'), 'Must never display 0 치즈');
+
+  // 2. Hidden VIDEO and MISSION donations
+  chzzkDmEngine.processChzzkSuperChatItem({
+    uid: 'u_video',
+    msg: '영상 추천!',
+    msgTypeCode: 10,
+    profile: JSON.stringify({ nickname: '视频粉' }),
+    extras: JSON.stringify({ donationType: 'VIDEO', payAmount: 0, continuousDonationDays: 0 })
+  });
+  assert.strictEqual(chzzkScEngine.history[0].amountLabel, '视频打赏');
+
+  chzzkDmEngine.processChzzkSuperChatItem({
+    uid: 'u_mission_hidden',
+    msg: '미션 도전!',
+    msgTypeCode: 10,
+    profile: JSON.stringify({ nickname: '任务粉' }),
+    extras: JSON.stringify({ donationType: 'MISSION', payAmount: 0, continuousDonationDays: 0 })
+  });
+  assert.strictEqual(chzzkScEngine.history[0].amountLabel, '任务打赏');
+
+  // 3. Exposed MISSION donation (payAmount: 1000)
+  chzzkDmEngine.processChzzkSuperChatItem({
+    uid: 'u_mission_shown',
+    msg: '1000 치즈 미션',
+    msgTypeCode: 10,
+    profile: JSON.stringify({ nickname: '0영듀팬' }),
+    extras: JSON.stringify({ donationType: 'MISSION', payAmount: 1000, continuousDonationDays: 0 })
+  });
+  assert.strictEqual(chzzkScEngine.history[0].amount, 1000);
+  assert.strictEqual(chzzkScEngine.history[0].amountLabel, '任务 1,000 치즈');
+
+  chzzkScEngine.destroy();
+  console.log('  Pass: Chzzk payAmount=0 hidden-amount formatting and donationType handling verified.');
+
+  console.log('[Test 25] SOOP Password Room Detection, Resolution, Chat Join & Modal Plumbing');
+  const origFetchPwd = globalThis.fetch;
+  let aidCalledWithoutPwd = false;
+  try {
+    globalThis.fetch = async (url, init) => {
+      const s = String(url);
+      if (s.includes('chapi.sooplive.co.kr/api/pwd_bj/station')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            station: { user_nick: '密码主播' },
+            broad: { broad_no: 298813799, broad_title: 'Password Room', subscription_only: 0, is_password: true }
+          })
+        };
+      }
+      if (s.includes('player_live_api.php?bjid=pwd_bj')) {
+        const params = new URLSearchParams(String(init?.body || ''));
+        const reqType = params.get('type');
+        const reqPwd = params.get('pwd') || '';
+        if (reqType === 'live') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              CHANNEL: {
+                RESULT: 1,
+                BPWD: 'Y',
+                BNO: '298813799',
+                BJID: 'pwd_bj',
+                BJNICK: '密码主播',
+                TITLE: 'Password Room',
+                CHATNO: '9701',
+                CHDOMAIN: 'chat-test.sooplive.com',
+                CHPT: '8060',
+                FTK: 'ftk_test',
+                RMD: 'https://livestream-manager.sooplive.com'
+              }
+            })
+          };
+        }
+        if (reqType === 'aid') {
+          if (!reqPwd) aidCalledWithoutPwd = true;
+          if (reqPwd === 'secret') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ CHANNEL: { RESULT: 1, AID: 'mock_aid_token' } })
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ CHANNEL: { RESULT: 0, GDPR: false } })
+          };
+        }
+      }
+      if (s.includes('/broad/a/watch')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            result: 1,
+            data: { is_password_check: true, hls_authentication_key: '', chromecast_authentication_key: '' }
+          })
+        };
+      }
+      if (s.includes('broad_stream_assign.html')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ view_url: 'https://live-global-cdn-v02.sooplive.com/live/298813799/master.m3u8' })
+        };
+      }
+      throw new Error('Unexpected fetch in Test 25: ' + s);
+    };
+
+    // 1. Missing password must immediately prompt without requesting type=aid
+    const noPwdRes = await StreamResolver.resolveSoop('pwd_bj');
+    assert.strictEqual(noPwdRes.isLive, false);
+    assert.strictEqual(noPwdRes.isPassword, true);
+    assert.strictEqual(noPwdRes.requiresPassword, true);
+    assert.strictEqual(noPwdRes.passwordError, false);
+    assert.strictEqual(aidCalledWithoutPwd, false, 'Must skip type=aid when BPWD=Y and password is empty');
+
+    // 2. Wrong password must signal requiresPassword + passwordError
+    const wrongPwdRes = await StreamResolver.resolveSoop('pwd_bj', { password: 'wrong' });
+    assert.strictEqual(wrongPwdRes.isLive, false);
+    assert.strictEqual(wrongPwdRes.isPassword, true);
+    assert.strictEqual(wrongPwdRes.requiresPassword, true);
+    assert.strictEqual(wrongPwdRes.passwordError, true);
+    assert(wrongPwdRes.message.includes('密码错误'), 'Wrong password response must explain error');
+
+    // 3. Correct password must obtain AID, resolve stream URL, and return fanTicket + password
+    const okPwdRes = await StreamResolver.resolveSoop('pwd_bj', { password: 'secret' });
+    assert.strictEqual(okPwdRes.isLive, true);
+    assert.strictEqual(okPwdRes.isPassword, true);
+    assert.strictEqual(okPwdRes.password, 'secret');
+    assert.strictEqual(okPwdRes.fanTicket, 'ftk_test');
+    assert(okPwdRes.streamUrl.includes('aid=mock_aid_token'), 'Resolved streamUrl must carry AID token');
+  } finally {
+    globalThis.fetch = origFetchPwd;
+  }
+
+  // 4. SOOP Chat 0002 join payload builder with and without password
+  assert.strictEqual(
+    DanmakuEngine.buildSoopJoinPayload('9701', { fanTicket: 'ftk_test', password: 'secret' }),
+    `\x0c9701\x0cftk_test\x0c0\x0c\x0clog\x11\x12pwd\x11secret\x12pver\x112\x12\x0c`,
+    'SOOP 0002 join payload must include FTK and addInfo pwd when password is set'
+  );
+  assert.strictEqual(
+    DanmakuEngine.buildSoopJoinPayload('9701'),
+    `\x0c9701\x0c\x0c0\x0c\x0c\x0c`,
+    'SOOP 0002 join payload for public room must remain compact'
+  );
+
+  // 5. Static verification of UI modal and player plumbing
+  const pwdPlayerHtml = fs.readFileSync('player/player.html', 'utf8');
+  const pwdPlayerJs = fs.readFileSync('player/player.js', 'utf8');
+  const pwdPlayerCss = fs.readFileSync('player/player.css', 'utf8');
+  const pwdApiDoc = fs.readFileSync('docs/PLATFORM_API_REFERENCE.md', 'utf8');
+  assert(
+    pwdPlayerHtml.includes('id="modal-room-password"') &&
+      pwdPlayerHtml.includes('id="room-pwd-input"') &&
+      pwdPlayerHtml.includes('id="room-pwd-error"') &&
+      pwdPlayerHtml.includes('id="btn-submit-room-pwd"') &&
+      pwdPlayerHtml.includes('id="btn-cancel-room-pwd"'),
+    'player.html must contain the room password modal elements'
+  );
+  assert(pwdPlayerCss.includes('.room-pwd-modal-box') && pwdPlayerCss.includes('.room-pwd-input'), 'player.css must style the room password modal');
+  assert(
+    pwdPlayerJs.includes('promptRoomPassword(') &&
+      pwdPlayerJs.includes('resolveStreamWithPassword(') &&
+      pwdPlayerJs.includes('password: this.currentStreamData?.password || \'\'') &&
+      pwdPlayerJs.includes('const { password: _pwd, fanTicket: _ftk, ...safeStreamData } = slot.currentStreamData;'),
+    'player.js must wire password modal, quality re-resolve forwarding, and strip password from localStorage persistence'
+  );
+  assert(pwdApiDoc.includes('pwd={password}') && pwdApiDoc.includes('pwd\\x11{password}'), 'PLATFORM_API_REFERENCE.md must document password room flow');
+  console.log('  Pass: SOOP password room detection, AID/chat pwd plumbing, UI modal, and storage sanitization verified.');
+
+  console.log('[Test 26] SOOP Custom Signature Balloon & Adcon Image Resolution (No Default Hijack)');
+  const origFetchBalloon = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('get_balloon_storytelling_info.php')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            result: 1,
+            mainBalloons: {
+              isSignatureBalloon: true,
+              list: [
+                { number: '109', imageUrl: '//static.file.sooplive.com/starballoon/story_m/y1026_109.png' }
+              ]
+            },
+            categoryBalloons: {
+              isCategoryBalloon: true,
+              list: [
+                {
+                  name: 'League of Legends',
+                  list: [
+                    { number: '1', imageUrl: 'https://res.sooplive.com/new_player/items/m_balloon_1_00040019.png' }
+                  ]
+                },
+                {
+                  name: 'Stars',
+                  list: [
+                    { number: '100', imageUrl: 'https://res.sooplive.com/new_player/items/m_balloon_100_en.png' }
+                  ]
+                }
+              ]
+            }
+          })
+        };
+      }
+      throw new Error('Unexpected fetch in Test 26: ' + url);
+    };
+
+    const balloonScEngine = new SuperChatEngine({ slotId: 'balloon-test', dom: null, currentStreamData: { platform: 'soop' } });
+    const balloonSlot = {
+      slotId: 'balloon-slot',
+      currentStreamData: { platform: 'soop', channelId: 'y1026', isLive: true },
+      dom: { querySelector: () => null },
+      superChatEngine: balloonScEngine,
+      subtitleEngine: { enabled: false },
+      manager: { saveState() {} }
+    };
+    const balloonDanmaku = new DanmakuEngine(balloonSlot);
+    await balloonDanmaku.loadSoopBalloonStorytelling('y1026', '298999999');
+
+    // a. Signature balloon outside 6-item mainBalloons must NOT be hijacked by categoryBalloons count 100 default
+    assert.strictEqual(
+      balloonDanmaku.resolveSoopBalloonImage({
+        bjId: 'y1026',
+        count: 100,
+        fileName: 'y1026_100',
+        isDefault: false,
+        senderLanguage: 'en_US',
+        urlModify: '1569404999'
+      }),
+      'https://static.file.sooplive.com/starballoon/story_m/y1026_100.png?v=1569404999',
+      'Signature balloon outside mainBalloons must resolve to story_m without _en and without default hijack'
+    );
+
+    // b. Case-insensitive bjId with reconnect suffix
+    assert.strictEqual(
+      balloonDanmaku.resolveSoopBalloonImage({
+        bjId: 'Gosegu2(1)',
+        count: 1439,
+        fileName: 'gosegu2_1439',
+        isDefault: false,
+        senderLanguage: 'zh_CN'
+      }),
+      'https://static.file.sooplive.com/starballoon/story_m/gosegu2_1439.png',
+      'Case-insensitive bjId with suffix must resolve to signature story_m URL'
+    );
+
+    // c. Category balloon {count}_{cateNo}
+    assert.strictEqual(
+      balloonDanmaku.resolveSoopBalloonImage({
+        bjId: 'lshooooo',
+        count: 1,
+        fileName: '1_00040019',
+        isDefault: false,
+        senderLanguage: 'ko_KR'
+      }),
+      'https://res.sooplive.com/new_player/items/m_balloon_1_00040019.png',
+      'Category balloon stem 1_00040019 must resolve to new_player/items/m_balloon_1_00040019.png'
+    );
+
+    // d. Standard non-Korean balloon
+    assert.strictEqual(
+      balloonDanmaku.resolveSoopBalloonImage({
+        bjId: 'y1026',
+        count: 100,
+        fileName: '100',
+        isDefault: false,
+        senderLanguage: 'en_US'
+      }),
+      'https://res.sooplive.com/new_player/items/m_balloon_100_en.png',
+      'Standard non-Korean balloon must append _en'
+    );
+
+    // e. Event balloon
+    assert.strictEqual(
+      balloonDanmaku.resolveSoopBalloonImage({
+        bjId: 'y1026',
+        count: 50,
+        fileName: 'evt_lunar',
+        isDefault: false,
+        senderLanguage: 'zh_CN'
+      }),
+      'https://static.file.sooplive.com/starballoon/story_m/evt_lunar_cn.png',
+      'Event balloon must append _cn for zh_CN'
+    );
+
+    // f. Default balloon flag returns empty string
+    assert.strictEqual(
+      balloonDanmaku.resolveSoopBalloonImage({
+        bjId: 'y1026',
+        count: 100,
+        fileName: '100',
+        isDefault: true
+      }),
+      '',
+      'isDefault=true must return empty URL'
+    );
+
+    // g. End-to-end 0018 wire packet for y1026_100
+    const wire0018 = `${S}y1026${S}fan123${S}粉丝${S}100${S}0${S}0${S}100${S}y1026_100${S}0${S}0${S}kor${S}uuid${S}en_US${S}1569404999${S}`;
+    balloonDanmaku.processSoopDataOpcode('0018', wire0018, 'y1026');
+    assert.strictEqual(
+      balloonScEngine.history[0].imageUrl,
+      'https://static.file.sooplive.com/starballoon/story_m/y1026_100.png?v=1569404999',
+      'End-to-end 0018 processing must attach custom signature imageUrl with version query'
+    );
+
+    // h. Live 0087 adcon uses parts[8] urlDefault with pc_ -> mobile_ and pc_0 -> default svg
+    const wire0087Custom = `${S}3650${S}y1026${S}ad_fan${S}广告粉${S}加推${S}${S}${S}${S}//static.file.sooplive.com/adballoon/pc_9988.png${S}10${S}0${S}0${S}0${S}0${S}0${S}0${S}ko_KR${S}42${S}`;
+    balloonDanmaku.processSoopDataOpcode('0087', wire0087Custom, 'y1026');
+    assert.strictEqual(
+      balloonScEngine.history[0].imageUrl,
+      'https://static.file.sooplive.com/adballoon/mobile_9988.png?v=42',
+      '0087 live adcon must rewrite pc_ to mobile_ on urlDefault and attach urlModify'
+    );
+
+    const wire0087Default = `${S}3650${S}y1026${S}ad_fan2${S}广告粉2${S}普通${S}${S}${S}${S}//static.file.sooplive.com/adballoon/pc_001.png${S}5${S}0${S}0${S}0${S}0${S}0${S}0${S}ko_KR${S}${S}`;
+    balloonDanmaku.processSoopDataOpcode('0087', wire0087Default, 'y1026');
+    assert.strictEqual(
+      balloonScEngine.history[0].imageUrl,
+      'https://res.sooplive.com/images/chatting/donation/adballoon_default.svg',
+      '0087 live adcon with pc_0 must map to adballoon_default.svg'
+    );
+
+    balloonScEngine.destroy();
+  } finally {
+    globalThis.fetch = origFetchBalloon;
+  }
+  console.log('  Pass: SOOP custom signature balloon and adcon image resolution verified.');
+
+  console.log('[Test 27] SOOP Offline Secondary Check via Channel Home Broad API (Overseas Geo-Restricted Streams)');
+  const origFetchGeo = globalThis.fetch;
+  const checkedApiChannelIds = [];
+  try {
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('preferbjOnLnbController.php')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            RESULT: 1,
+            DATA: {
+              streamer_list: [
+                { user_id: 'normal_live', user_nick: '普通开播', broad_no: '100001', broad_title: '正常直播', is_password: '0', view_cnt: '300' },
+                { user_id: 'gosegu2', user_nick: '고세구', broad_no: '0', broad_title: '', is_password: '0', view_cnt: '0' },
+                { user_id: 'offline_bj', user_nick: '已下播', broad_no: '0', broad_title: '', is_password: '0', view_cnt: '0' }
+              ]
+            }
+          })
+        };
+      }
+      if (s.includes('myapi.sooplive.com/api/favorite')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              {
+                user_id: 'normal_live',
+                broad_info: [{ broad_no: 100001, subscription_only: 0, is_password: false, is_subtitle: true }]
+              }
+            ]
+          })
+        };
+      }
+      if (s.includes('api-channel.sooplive.com/v1.1/channel/')) {
+        const m = s.match(/\/channel\/([^/]+)\/home\/section\/broad/);
+        if (m) checkedApiChannelIds.push(m[1]);
+        if (s.includes('/channel/gosegu2/home/section/broad')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              broadNo: 299119809,
+              broadCateNo: 350069,
+              parentBroadNo: 0,
+              userId: 'gosegu2',
+              broadTitle: '7시) 소아온 안본눈의 첫 같이보기 ~!',
+              broadTitleTranslate: '7点）未看过小儿温的第一次一起看～！',
+              broadType: '21',
+              broadStart: '2026-12-06T08:43:05.000Z',
+              currentSumViewer: 9622,
+              broadGrade: 0,
+              subscriptionOnly: 0,
+              totalViewCnt: 38151,
+              isPassword: false,
+              categoryName: 'Sword Art Online',
+              categoryTags: ['Sword Art Online']
+            })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => ''
+        };
+      }
+      return { ok: false, status: 404, json: async () => null };
+    };
+
+    const followingsGeo = await AccountManager.fetchSoopFollowings();
+    const goseguItem = followingsGeo.find((x) => x.channelId === 'gosegu2');
+    const offlineItem = followingsGeo.find((x) => x.channelId === 'offline_bj');
+    const normalItem = followingsGeo.find((x) => x.channelId === 'normal_live');
+
+    assert.strictEqual(checkedApiChannelIds.includes('normal_live'), false, 'Already-live streamer must not trigger redundant api-channel check');
+    assert.strictEqual(checkedApiChannelIds.includes('gosegu2'), true, 'Offline SOOP streamer must be secondary-checked via api-channel');
+    assert.strictEqual(checkedApiChannelIds.includes('offline_bj'), true);
+
+    assert.strictEqual(goseguItem.isLive, true, 'Geo-restricted streamer live on api-channel must flip to isLive=true');
+    assert.strictEqual(goseguItem.geoRestricted, true, 'Secondary-detected live streamer must be marked geoRestricted=true');
+    assert.strictEqual(goseguItem.broadNo, '299119809');
+    assert.strictEqual(goseguItem.title, '7点）未看过小儿温的第一次一起看～！');
+    assert.strictEqual(goseguItem.viewers, 9622);
+    assert.strictEqual(goseguItem.category, 'Sword Art Online');
+    assert.strictEqual(goseguItem.openTime, Date.parse('2026-12-06T08:43:05.000Z'));
+    assert.strictEqual(goseguItem.liveThumb, 'https://liveimg.sooplive.com/m/299119809');
+
+    assert.strictEqual(offlineItem.isLive, false, 'Empty 200 api-channel response must keep streamer offline');
+    assert.strictEqual(offlineItem.geoRestricted, false);
+    assert.strictEqual(normalItem.isLive, true);
+    assert.strictEqual(normalItem.geoRestricted, false);
+  } finally {
+    globalThis.fetch = origFetchGeo;
+  }
+
+  const geoAccountMgrCode = fs.readFileSync('core/account-manager.js', 'utf8');
+  const geoPlayerJs = fs.readFileSync('player/player.js', 'utf8');
+  const geoPlayerCss = fs.readFileSync('player/player.css', 'utf8');
+  const geoApiDoc = fs.readFileSync('docs/PLATFORM_API_REFERENCE.md', 'utf8');
+  assert(geoAccountMgrCode.includes('api-channel') && geoAccountMgrCode.includes('/home/section/broad'), 'AccountManager must update DNR and call home/section/broad');
+  assert(geoPlayerJs.includes('stream-restrict-tag geo-only') && geoPlayerJs.includes('>限区<') && geoPlayerJs.includes('Boolean(f.geoRestricted)'), 'Sidebar must render 限区 badge and track geoRestricted in silent refresh');
+  assert(geoPlayerCss.includes('.stream-restrict-tag.geo-only'), 'player.css must style geo-only sidebar badge');
+  assert(geoApiDoc.includes('api-channel.sooplive.com/v1.1/channel/'), 'PLATFORM_API_REFERENCE.md must document channel home broad API');
+  console.log('  Pass: SOOP offline secondary live detection, 限区 badge, and DNR rule verified.');
+
+  console.log('[Test 28] CI.ME 4K UHD Stream Resolution, Sign-Cookie, Variant Parser & Player/DNR Plumbing');
+  const origFetchCimeUhd = globalThis.fetch;
+  try {
+    let signCookieCalls = 0;
+    let lastSignPayload = null;
+    let lastSignCreds = null;
+    globalThis.fetch = async (url, init = {}) => {
+      const s = String(url);
+      if (s === 'https://ci.me/api/app/channels/miraihanavi/live') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 200,
+            data: {
+              state: 'ACTIVE',
+              title: '4K Live Test',
+              curViewerCnt: 500,
+              openedAt: '2026-12-12T10:00:00.000Z',
+              category: { name: 'Just Chatting' },
+              channel: { id: 1007064, slug: 'miraihanavi', name: 'Mirai Hanavi', canLiveCaption: true },
+              playback: {
+                url: 'https://13e6217ef783.ap-northeast-2.playback.live-video.net/api/video/v1/test.m3u8',
+                urlUhd: 'https://uhd.cf.ci.me/live/1007064/master.m3u8',
+                uhdActive: true,
+                canWatchUhd: true,
+                uhdFps: 60
+              }
+            }
+          })
+        };
+      }
+      if (s === 'https://ci.me/api/app/channels/miraihanavi/live-mode') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ code: 200, data: { canLiveCaption: true, captionAvailable: true } })
+        };
+      }
+      if (s === 'https://ci.me/api/app/channels/lockeduhd/live') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 200,
+            data: {
+              state: 'ACTIVE',
+              title: '4K Locked Test',
+              channel: { id: 2002, slug: 'lockeduhd', name: 'Locked UHD', canLiveCaption: false },
+              playback: {
+                url: 'https://13e6217ef783.ap-northeast-2.playback.live-video.net/api/video/v1/locked.m3u8',
+                urlUhd: null,
+                uhdActive: true,
+                canWatchUhd: false,
+                uhdFps: null
+              }
+            }
+          })
+        };
+      }
+      if (s === 'https://ci.me/api/app/channels/lockeduhd/live-mode') {
+        return { ok: false, status: 404 };
+      }
+      if (s === 'https://ci.me/api/app/streams/sign-cookie') {
+        signCookieCalls++;
+        lastSignPayload = JSON.parse(init.body || '{}');
+        lastSignCreds = init.credentials;
+        if (lastSignPayload.channelId === 'fail_id') {
+          return { ok: false, status: 403, json: async () => ({ code: 403 }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 200,
+            data: {
+              cookiePath: '/live/1007064/*',
+              expiresAt: '2026-12-12T10:15:00.000Z',
+              refreshAfterSec: 60
+            }
+          })
+        };
+      }
+      return { ok: false, status: 404, json: async () => null };
+    };
+
+    const uhdRes = await StreamResolver.resolveCime('miraihanavi');
+    assert.strictEqual(uhdRes.isLive, true);
+    assert.strictEqual(uhdRes.cimeChannelId, '1007064');
+    assert.strictEqual(uhdRes.uhdStreamUrl, 'https://uhd.cf.ci.me/live/1007064/master.m3u8');
+    assert.strictEqual(uhdRes.uhdActive, true);
+    assert.strictEqual(uhdRes.canWatchUhd, true);
+    assert.strictEqual(uhdRes.uhdFps, 60);
+    assert.strictEqual(uhdRes.streamUrl, 'https://13e6217ef783.ap-northeast-2.playback.live-video.net/api/video/v1/test.m3u8');
+
+    const lockedRes = await StreamResolver.resolveCime('lockeduhd');
+    assert.strictEqual(lockedRes.uhdActive, true);
+    assert.strictEqual(lockedRes.canWatchUhd, false);
+    assert.strictEqual(lockedRes.uhdStreamUrl, '');
+
+    const signRes = await StreamResolver.signCimeUhdCookie('1007064');
+    assert.strictEqual(signCookieCalls, 1);
+    assert.deepStrictEqual(lastSignPayload, { type: 'UHD', channelId: '1007064' });
+    assert.strictEqual(lastSignCreds, 'include');
+    assert.strictEqual(signRes.cookiePath, '/live/1007064/*');
+    assert.strictEqual(signRes.expiresAt, '2026-12-12T10:15:00.000Z');
+    assert.strictEqual(signRes.refreshAfterSec, 60);
+
+    let signFailed = false;
+    try {
+      await StreamResolver.signCimeUhdCookie('fail_id');
+    } catch (_) {
+      signFailed = true;
+    }
+    assert.strictEqual(signFailed, true, 'signCimeUhdCookie must throw on HTTP non-2xx');
+  } finally {
+    globalThis.fetch = origFetchCimeUhd;
+  }
+
+  const sampleM3u8 = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:BANDWIDTH=8791424,RESOLUTION=1920x1080,FRAME-RATE=60.000',
+    '1080p60.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,FRAME-RATE=30.000',
+    '1080p30.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=3400000,RESOLUTION=1280x720,FRAME-RATE=60.000',
+    '720p60.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=854x480',
+    '480p.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=750000,RESOLUTION=640x360',
+    '360p.m3u8'
+  ].join('\n');
+  const parsedVariants = StreamResolver.parseHlsVariants(sampleM3u8);
+  assert.deepStrictEqual(
+    parsedVariants.map((v) => ({ height: v.height, bitrate: v.bitrate })),
+    [
+      { height: 1080, bitrate: 8791424 },
+      { height: 720, bitrate: 3400000 },
+      { height: 480, bitrate: 1500000 },
+      { height: 360, bitrate: 750000 }
+    ],
+    'parseHlsVariants must deduplicate by height keeping max bitrate and sort descending'
+  );
+
+  const uhdAccountMgrCode = fs.readFileSync('core/account-manager.js', 'utf8');
+  const uhdBgCode = fs.readFileSync('background.js', 'utf8');
+  const uhdPlayerJs = fs.readFileSync('player/player.js', 'utf8');
+  const uhdApiDoc = fs.readFileSync('docs/PLATFORM_API_REFERENCE.md', 'utf8');
+  assert(
+    uhdAccountMgrCode.includes('id: 10015') &&
+      uhdAccountMgrCode.includes('access-control-allow-credentials'),
+    'AccountManager must configure DNR Rule 10015 with allow-credentials for ci.me'
+  );
+  assert(
+    uhdBgCode.includes("case 'SIGN_CIME_UHD_COOKIE'") &&
+      uhdBgCode.includes("startsWith('CloudFront-')"),
+    'background.js must handle SIGN_CIME_UHD_COOKIE and skip DNR reload for CloudFront- cookies'
+  );
+  assert(
+    uhdPlayerJs.includes('switchCimeToUhd(') &&
+      uhdPlayerJs.includes('switchCimeToStandard(') &&
+      uhdPlayerJs.includes('startCimeUhdCookieRefresh(') &&
+      uhdPlayerJs.includes('cime_4k') &&
+      uhdPlayerJs.includes('cime_4k_locked') &&
+      uhdPlayerJs.includes('xhr.withCredentials = withCredentials'),
+    'player.js must implement CI.ME 4K UHD switching, cookie refresh, locked option, and scoped withCredentials'
+  );
+  const clockSyncMatch = uhdPlayerJs.match(/startClockSync\(\)\s*\{[\s\S]*?\n  \}/);
+  assert(clockSyncMatch, 'player.js must define startClockSync()');
+  assert(
+    !clockSyncMatch[0].includes('isCimeUhdMode = false') &&
+      !clockSyncMatch[0].includes('stopCimeUhdCookieRefresh('),
+    'startClockSync() must NOT reset isCimeUhdMode or stop 4K cookie refresh'
+  );
+  assert(
+    uhdApiDoc.includes('/api/app/streams/sign-cookie') &&
+      uhdApiDoc.includes('withCredentials = true'),
+    'PLATFORM_API_REFERENCE.md must document CI.ME 4K UHD sign-cookie flow'
+  );
+  console.log('  Pass: CI.ME 4K UHD stream resolution, sign-cookie, variant parser, and player/DNR plumbing verified.');
+
   console.log('\nAll integration tests passed successfully.');
 }
 

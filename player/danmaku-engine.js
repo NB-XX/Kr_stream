@@ -25,11 +25,14 @@ export class DanmakuEngine {
 
     // 弹幕去重缓存 (防止双重连接或重传造成弹幕出现两遍)
     this.recentDanmaku = new Map();
+    // SOOP 气球打赏与紧随其后的附带文本弹幕 (0018/0033 -> 0005) 关联窗口
+    this.pendingSoopDonations = new Map();
 
     // 表情映射缓存 (支持 Chzzk {:id:} 及 SOOP 签名表情与基础表情)
     this.emojiCache = new Map();
     this._soopManifestLoaded = false;
     this.soopBalloonMap = new Map();
+    this.soopSignatureBalloonMap = new Map();
     this._loadedBalloonChannels = new Set();
 
     // 弹幕轨道调度 (防止重叠碰撞)
@@ -402,6 +405,7 @@ export class DanmakuEngine {
     this.closeSecondarySocket();
     this.isConnected = false;
     this.tracks = [];
+    this.pendingSoopDonations.clear();
     if (this.containerEl) {
       const children = Array.from(this.containerEl.children);
       for (const child of children) {
@@ -467,19 +471,22 @@ export class DanmakuEngine {
   /**
    * 加载 SOOP 主播专属特殊气球 / 签名气球图片配置
    */
-  async loadSoopBalloonStorytelling(channelId) {
-    const cleanId = String(channelId || '').replace(/\(\d+\)$/, '').trim();
-    if (!cleanId || this._loadedBalloonChannels.has(cleanId)) return;
-    this._loadedBalloonChannels.add(cleanId);
+  async loadSoopBalloonStorytelling(channelId, broadNo = '') {
+    const cleanId = String(channelId || '').replace(/\([^)]*\)/g, '').trim();
+    const lowerId = cleanId.toLowerCase();
+    if (!cleanId || this._loadedBalloonChannels.has(lowerId)) return;
+    this._loadedBalloonChannels.add(lowerId);
 
     const normalizeUrl = (url) => {
       if (!url || typeof url !== 'string') return '';
-      return url.startsWith('//') ? `https:${url}` : url;
+      const trimmed = url.trim();
+      return trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
     };
 
     try {
+      const bnoQuery = broadNo ? `&nBroadNo=${encodeURIComponent(String(broadNo))}` : '';
       const res = await fetch(
-        `https://live.sooplive.com/api/get_balloon_storytelling_info.php?szBjId=${encodeURIComponent(cleanId)}`,
+        `https://live.sooplive.com/api/get_balloon_storytelling_info.php?szBjId=${encodeURIComponent(cleanId)}${bnoQuery}`,
         {
           headers: {
             'Origin': 'https://play.sooplive.com',
@@ -490,19 +497,24 @@ export class DanmakuEngine {
       if (!res.ok) return;
       const data = await res.json();
 
-      const registerItem = (item, isSignature = false) => {
+      const registerItem = (item, isSignatureSection = false) => {
         const url = normalizeUrl(item?.imageUrl);
         if (!url) return;
         const numStr = item?.number !== undefined ? String(item.number).trim() : '';
         const stemMatch = url.match(/\/([^\/?#]+)\.[a-z0-9]+(?:[?#].*)?$/i);
-        if (stemMatch && stemMatch[1]) {
-          this.soopBalloonMap.set(stemMatch[1], url);
+        const lowerStem = stemMatch?.[1] ? stemMatch[1].toLowerCase() : '';
+        const isCustomSignatureAsset = url.includes('/starballoon/') && !url.includes('/new_player/items/m_balloon_');
+
+        if (lowerStem) {
+          this.soopBalloonMap.set(lowerStem, url);
         }
-        if (numStr && cleanId) {
-          this.soopBalloonMap.set(`${cleanId}_${numStr}`, url);
-        }
-        if (numStr && !isSignature) {
-          this.soopBalloonMap.set(numStr, url);
+        if (isSignatureSection && isCustomSignatureAsset) {
+          if (lowerStem) {
+            this.soopSignatureBalloonMap.set(lowerStem, url);
+          }
+          if (numStr && lowerId) {
+            this.soopSignatureBalloonMap.set(`${lowerId}_${numStr}`, url);
+          }
         }
       };
 
@@ -517,32 +529,105 @@ export class DanmakuEngine {
     } catch (e) {}
   }
 
-  resolveSoopBalloonImage({ bjId = '', count = 0, fileName = '', isDefault = false, urlModify = '' } = {}) {
-    const cleanBjId = String(bjId || '').replace(/\(\d+\)$/, '').trim();
-    const cleanFile = String(fileName || '').trim();
+  resolveSoopBalloonImage({ bjId = '', count = 0, fileName = '', isDefault = false, senderLanguage = 'ko_KR', urlModify = '' } = {}) {
+    const cleanBjId = String(bjId || '').replace(/\([^)]*\)/g, '').trim();
+    const lowerBjId = cleanBjId.toLowerCase();
+    const cleanFile = String(fileName || '').replace(/\r/gi, '').trim();
     const cleanCount = count ? String(count) : '';
+    const lang = String(senderLanguage || 'ko_KR').trim() || 'ko_KR';
+    const mod = String(urlModify || '').trim();
 
-    if (isDefault && !cleanFile) return '';
+    if (isDefault) return '';
+
+    const appendMod = (url) => (url && mod && !url.includes('?') ? `${url}?v=${encodeURIComponent(mod)}` : url);
+
+    if (!cleanFile) {
+      if (lowerBjId && cleanCount && this.soopSignatureBalloonMap?.has(`${lowerBjId}_${cleanCount}`)) {
+        return appendMod(this.soopSignatureBalloonMap.get(`${lowerBjId}_${cleanCount}`));
+      }
+      return '';
+    }
+
+    if (/^(https?:)?\/\//i.test(cleanFile)) {
+      const directUrl = cleanFile.startsWith('//') ? `https:${cleanFile}` : cleanFile;
+      return appendMod(directUrl);
+    }
+
+    const fileExtMatch = cleanFile.match(/\.(png|gif|webp|jpg|jpeg|svg)$/i);
+    const ext = fileExtMatch ? fileExtMatch[0] : '.png';
+    const fileStem = cleanFile.replace(/\.(png|gif|webp|jpg|jpeg|svg)$/i, '');
+    const lowerStem = fileStem.toLowerCase();
+
+    const isEventBalloon = lowerStem.includes('evt');
+    const isStandardOrCategoryStem = /^\d+(?:_\d+)?(?:_[a-z]{2})?$/i.test(fileStem) || lowerStem.startsWith('m_balloon_');
+    const isSignatureBalloon = !isEventBalloon && Boolean(
+      (lowerBjId && lowerStem.includes(lowerBjId)) ||
+      this.soopSignatureBalloonMap?.has(lowerStem) ||
+      (fileStem.includes('_') && !isStandardOrCategoryStem)
+    );
 
     let resolvedUrl = '';
-    if (cleanFile && this.soopBalloonMap.has(cleanFile)) {
-      resolvedUrl = this.soopBalloonMap.get(cleanFile);
-    } else if (cleanBjId && cleanCount && this.soopBalloonMap.has(`${cleanBjId}_${cleanCount}`)) {
-      resolvedUrl = this.soopBalloonMap.get(`${cleanBjId}_${cleanCount}`);
-    } else if (!isDefault && cleanCount && this.soopBalloonMap.has(cleanCount)) {
-      resolvedUrl = this.soopBalloonMap.get(cleanCount);
-    } else if (!isDefault && cleanFile) {
-      if ((cleanBjId && cleanFile.includes(cleanBjId)) || cleanFile.includes('_') || cleanFile.includes('evt')) {
-        resolvedUrl = `https://static.file.sooplive.com/starballoon/story_m/${encodeURIComponent(cleanFile)}.png`;
+    if (isSignatureBalloon) {
+      if (this.soopSignatureBalloonMap?.has(lowerStem)) {
+        resolvedUrl = this.soopSignatureBalloonMap.get(lowerStem);
       } else {
-        resolvedUrl = `https://res.sooplive.com/new_player/items/m_balloon_${encodeURIComponent(cleanFile)}.png`;
+        resolvedUrl = `https://static.file.sooplive.com/starballoon/story_m/${encodeURIComponent(fileStem)}${ext}`;
       }
+    } else if (isEventBalloon) {
+      let eventName = fileStem;
+      if (lang !== 'ko_KR') {
+        let langSuffix = '';
+        if (lang === 'zh_CN') langSuffix = '_cn';
+        else if (lang === 'zh_TW') langSuffix = '_tw';
+        else {
+          const shortCode = lang.split('_')[0].slice(0, 2).toLowerCase();
+          if (shortCode) langSuffix = `_${shortCode}`;
+        }
+        if (langSuffix && !lowerStem.endsWith(langSuffix)) {
+          eventName += langSuffix;
+        }
+      }
+      resolvedUrl = `https://static.file.sooplive.com/starballoon/story_m/${encodeURIComponent(eventName)}${ext}`;
+    } else {
+      let stdName = fileStem.replace(/^m_balloon_/i, '');
+      if (lang !== 'ko_KR' && !/_en$/i.test(stdName)) {
+        stdName += '_en';
+      }
+      resolvedUrl = `https://res.sooplive.com/new_player/items/m_balloon_${encodeURIComponent(stdName)}${ext}`;
     }
 
-    if (resolvedUrl && urlModify && !resolvedUrl.includes('?')) {
-      resolvedUrl = `${resolvedUrl}?v=${encodeURIComponent(urlModify)}`;
+    return appendMod(resolvedUrl);
+  }
+
+  resolveSoopAdconImage({ title = '', urlImg = '', urlDefault = '', senderLanguage = 'ko_KR', urlModify = '' } = {}) {
+    const normalizeUrl = (u) => {
+      const s = String(u || '').replace(/\r/gi, '').trim();
+      return s.startsWith('//') ? `https:${s}` : s;
+    };
+    const lang = String(senderLanguage || 'ko_KR').trim() || 'ko_KR';
+    const mod = String(urlModify || '').trim();
+    const appendMod = (url) => (url && mod && !url.includes('?') ? `${url}?v=${encodeURIComponent(mod)}` : url);
+
+    const normImg = normalizeUrl(urlImg);
+    const normDefault = normalizeUrl(urlDefault);
+
+    if (String(title || '').trim() && normImg) {
+      return normImg;
     }
-    return resolvedUrl;
+
+    let chosen = normDefault || normImg;
+    if (!chosen) return '';
+
+    if (lang && lang !== 'ko_KR' && !/_en\.[a-z]+(\?|$)/i.test(chosen)) {
+      chosen = chosen.replace(/\.([a-z]+)(\?|$)/i, '_en.$1$2');
+    }
+
+    if (chosen.includes('pc_0')) {
+      return appendMod('https://res.sooplive.com/images/chatting/donation/adballoon_default.svg');
+    }
+
+    chosen = chosen.replace('pc_', 'mobile_');
+    return appendMod(chosen);
   }
 
   /**
@@ -551,16 +636,16 @@ export class DanmakuEngine {
    * ==========================================
    */
   async startSoopChat(streamData) {
-    let { channelId, chatDomain, chatPort, chatNo } = streamData;
+    let { channelId, chatDomain, chatPort, chatNo, fanTicket, password } = streamData;
 
     // 若流信息中未携带，从 API 补充
     if (!chatDomain || !chatPort || !chatNo) {
       try {
         const body = new URLSearchParams({
           bid: channelId,
-          bno: '',
+          bno: streamData.bno || streamData.broadNo || '',
           type: 'live',
-          pwd: '',
+          pwd: password || '',
           player_type: 'html5',
           stream_type: 'common',
           quality: 'original',
@@ -584,6 +669,7 @@ export class DanmakuEngine {
             chatDomain = json.CHANNEL.CHDOMAIN || chatDomain;
             chatPort = json.CHANNEL.CHPT ? parseInt(json.CHANNEL.CHPT, 10) : chatPort;
             chatNo = json.CHANNEL.CHATNO || chatNo;
+            fanTicket = json.CHANNEL.FTK || fanTicket;
           }
         }
       } catch (e) {}
@@ -594,7 +680,7 @@ export class DanmakuEngine {
     // 预加载当前主播的专属签名表情、官方默认表情与特殊气球图片配置
     this.initSoopManifest();
     this.loadSoopSignatureEmoticons(channelId);
-    this.loadSoopBalloonStorytelling(channelId);
+    this.loadSoopBalloonStorytelling(channelId, streamData.bno || streamData.broadNo || '');
 
     try {
       const STARTER = '\u001d\t';
@@ -643,7 +729,7 @@ export class DanmakuEngine {
               this.assignedUuid = text.slice(14, 50);
             }
             // 2. 发送进房指令 (0002)
-            const joinPayload = `${SEPARATOR}${chatNo}${SEPARATOR}${SEPARATOR}0${SEPARATOR}${SEPARATOR}${SEPARATOR}`;
+            const joinPayload = DanmakuEngine.buildSoopJoinPayload(chatNo, { fanTicket, password });
             ws.send(makePacket('0002', joinPayload));
 
             // 心跳保持 (每 30 秒)
@@ -666,155 +752,7 @@ export class DanmakuEngine {
             return;
           }
 
-          if (opcode === '0005') {
-            // 收到用户文本弹幕
-            const rawParts = payload.split(SEPARATOR);
-            const parts = rawParts[0] === '' ? rawParts.slice(1) : rawParts;
-            const comment = parts[0] ? parts[0].replace(/\r/gi, '') : '';
-            const user = parts[5] || parts[1] || '观众';
-            const flag = parts[6] || '';
-            const subMonth = Number(parts[7]) || 0;
-            const accSubMonth = Number(parts[10]) || 0;
-            const flagParts = String(flag).split('|');
-            const flag2 = Number(flagParts[1]) || 0;
-            // Tier 1 (18), Tier 2 (19), Tier 3 (20) 订阅或会员月数 > 0
-            const isTier = ((flag2 & (1 << 18)) !== 0) || ((flag2 & (1 << 19)) !== 0) || ((flag2 & (1 << 20)) !== 0);
-            const isMember = isTier || subMonth > 0 || accSubMonth > 0;
-
-            if (comment) {
-              this.addDanmaku(comment, user, { isMember, platform: 'soop' });
-            }
-          }
-
-          if (opcode === '0109') {
-            // 收到 SOOP 房间自定义表情贴纸 / OGQ 贴纸 (SVC_OGQ_EMOTICON)
-            const rawParts = payload.split(SEPARATOR);
-            const parts = rawParts[0] === '' ? rawParts.slice(1) : rawParts;
-            const comment = parts[1] ? parts[1].replace(/\r/gi, '') : '';
-            const ogqId = parts[2] || '';
-            const ogqNumber = parts[3] || '1';
-            const senderId = parts[5] || '';
-            const user = parts[6] || senderId || '观众';
-            const flag = parts[7] || '';
-            const szExt = parts[11] || 'png';
-            const subMonth = Number(parts[12]) || 0;
-            const accSubMonth = Number(parts[15]) || 0;
-
-            const flagParts = String(flag).split('|');
-            const flag2 = Number(flagParts[1]) || 0;
-            const isTier = ((flag2 & (1 << 18)) !== 0) || ((flag2 & (1 << 19)) !== 0) || ((flag2 & (1 << 20)) !== 0);
-            const isMember = isTier || subMonth > 0 || accSubMonth > 0;
-
-            if (ogqId) {
-              const ext = szExt || 'png';
-              const stickerUrl = `https://ogq-sticker-global-cdn-z01.sooplive.com/sticker/${ogqId}/${ogqNumber}.${ext}`;
-              const fallbackUrl = `https://ogq-sticker-global-cdn-z01.afreecatv.com/sticker/${ogqId}/${ogqNumber}.${ext}`;
-              const escapeHtml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-              const cleanComment = comment ? escapeHtml(comment.trim()) : '';
-              const stickerHtml = `<img class="danmaku-emoji danmaku-sticker" src="${stickerUrl}" alt="sticker" onerror="this.onerror=null;this.src='${fallbackUrl}';" />`;
-              const fullHtml = cleanComment ? `${cleanComment} ${stickerHtml}` : stickerHtml;
-
-              this.addDanmaku(fullHtml, user, {
-                isMember,
-                platform: 'soop',
-                isRawHtml: true
-              });
-            }
-          }
-
-          // SOOP 打赏与订阅事件 (0018: 星球, 0033: 广告气球/中继, 0091/0093: 订阅, 0108: 赠送订阅)
-          if ((opcode === '0018' || opcode === '0033' || opcode === '0091' || opcode === '0093' || opcode === '0108') && this.slot.superChatEngine) {
-            const rawParts = payload.split(SEPARATOR);
-            const parts = rawParts[0] === '' ? rawParts.slice(1) : rawParts;
-            const rawSenderId = opcode === '0033'
-              ? String(parts[3] || '').replace(/\([^)]*\)/g, '').trim()
-              : String(parts[1] || '').replace(/\([^)]*\)/g, '').trim();
-            const sender = (opcode === '0033' ? parts[4] : parts[2]) || rawSenderId || '观众';
-            const avatar = rawSenderId.length >= 2
-              ? `https://profile.img.sooplive.com/LOGO/${rawSenderId.slice(0, 2).toLowerCase()}/${rawSenderId}/${rawSenderId}.jpg`
-              : '';
-
-            if (opcode === '0018') {
-              const bjId = String(parts[0] || channelId || '').replace(/\(\d+\)$/, '').trim();
-              const count = parseInt(parts[3], 10) || 1;
-              const fileName = String(parts[7] || '').replace(/\r/gi, '').trim();
-              const isDefault = Number(parts[8]) === 1 || !fileName;
-              const urlModify = String(parts[13] || '').trim();
-              const imageUrl = this.resolveSoopBalloonImage({ bjId, count, fileName, isDefault, urlModify });
-              this.slot.superChatEngine.handleEvent({
-                type: 'donation',
-                platform: 'soop',
-                sender,
-                avatar,
-                amount: count,
-                amountLabel: `별풍선 ${count.toLocaleString()}개`,
-                imageUrl,
-                message: ''
-              });
-            } else if (opcode === '0033') {
-              const bjId = String(parts[1] || channelId || '').replace(/\(\d+\)$/, '').trim();
-              const count = parseInt(parts[5], 10) || parseInt(parts[3], 10) || 1;
-              const fileName = String(parts[8] || '').replace(/\r/gi, '').trim();
-              const isDefault = Number(parts[9]) === 1 || !fileName;
-              const urlModify = String(parts[14] || '').trim();
-              const imageUrl = this.resolveSoopBalloonImage({ bjId, count, fileName, isDefault, urlModify });
-              this.slot.superChatEngine.handleEvent({
-                type: 'donation',
-                platform: 'soop',
-                sender,
-                avatar,
-                amount: count,
-                amountLabel: `별풍선 ${count.toLocaleString()}개`,
-                imageUrl,
-                message: ''
-              });
-            } else if (opcode === '0091' || opcode === '0093') {
-              const months = parseInt(parts[3], 10) || 1;
-              this.slot.superChatEngine.handleEvent({
-                type: 'subscription',
-                platform: 'soop',
-                sender,
-                avatar,
-                amount: months,
-                amountLabel: `구독 ${months}개월`,
-                message: ''
-              });
-            } else if (opcode === '0108') {
-              this.slot.superChatEngine.handleEvent({
-                type: 'gift',
-                platform: 'soop',
-                sender,
-                avatar,
-                amount: 1,
-                amountLabel: '구독권 선물',
-                message: ''
-              });
-            }
-          }
-
-          // 转发官方 SVC_GLOBAL_SUBTITLE (0136) 与备用字幕信令
-          if ((opcode === '0136' || opcode === '0122' || opcode === '0139') && this.slot.subtitleEngine?.enabled) {
-            const cleanParts = payload.split(SEPARATOR).filter(p => p !== '');
-            // cleanParts: [chno, bjId, lang, subtitle, timestamp, ...]
-            let lang = '';
-            let subText = '';
-            if (cleanParts.length >= 4) {
-              lang = cleanParts[2];
-              subText = cleanParts[3];
-            } else if (cleanParts.length >= 2) {
-              subText = cleanParts[cleanParts.length - 1];
-            } else if (cleanParts.length === 1) {
-              subText = cleanParts[0];
-            }
-            if (subText && typeof subText === 'string') {
-              console.log(`[KRStream] 窗口 #${this.slot.slotId} 收到 SOOP 官方实时字幕 [${lang}]: ${subText}`);
-              if (this.slot.subtitleEngine) {
-                this.slot.subtitleEngine.lastWsSubtitleTime = Date.now();
-                this.slot.subtitleEngine.handleSubtitleReceived(subText.trim(), lang, '');
-              }
-            }
-            return;
-          }
+          this.processSoopDataOpcode(opcode, payload, channelId);
           return;
         }
 
@@ -861,6 +799,276 @@ export class DanmakuEngine {
     }
   }
 
+  trackPendingSoopDonation(senderId, scRecord) {
+    const cleanId = String(senderId || '').replace(/\([^)]*\)/g, '').trim();
+    if (!cleanId || !scRecord?.id) return;
+    const now = Date.now();
+    for (const [k, v] of this.pendingSoopDonations.entries()) {
+      if (now - v.time > 10000) this.pendingSoopDonations.delete(k);
+    }
+    this.pendingSoopDonations.set(cleanId, { scId: scRecord.id, time: now });
+  }
+
+  attachPendingSoopDonationMessage(senderId, message) {
+    const cleanId = String(senderId || '').replace(/\([^)]*\)/g, '').trim();
+    const cleanMsg = String(message || '').trim();
+    if (!cleanId || !cleanMsg || !this.pendingSoopDonations.has(cleanId)) return;
+    const pending = this.pendingSoopDonations.get(cleanId);
+    this.pendingSoopDonations.delete(cleanId);
+    if (Date.now() - pending.time <= 8000) {
+      this.slot.superChatEngine?.updateEventMessage?.(pending.scId, cleanMsg);
+    }
+  }
+
+  processSoopDataOpcode(opcode, payload, channelId = '') {
+    const SEPARATOR = '\x0c';
+
+    if (opcode === '0005') {
+      // 收到用户文本弹幕
+      const rawParts = payload.split(SEPARATOR);
+      const parts = rawParts[0] === '' ? rawParts.slice(1) : rawParts;
+      const comment = parts[0] ? parts[0].replace(/\r/gi, '') : '';
+      const rawSenderId = String(parts[1] || '').replace(/\([^)]*\)/g, '').trim();
+      const user = parts[5] || parts[1] || '观众';
+      const flag = parts[6] || '';
+      const subMonth = Number(parts[7]) || 0;
+      const accSubMonth = Number(parts[10]) || 0;
+      const flagParts = String(flag).split('|');
+      const flag2 = Number(flagParts[1]) || 0;
+      // Tier 1 (18), Tier 2 (19), Tier 3 (20) 订阅或会员月数 > 0
+      const isTier = ((flag2 & (1 << 18)) !== 0) || ((flag2 & (1 << 19)) !== 0) || ((flag2 & (1 << 20)) !== 0);
+      const isMember = isTier || subMonth > 0 || accSubMonth > 0;
+
+      if (comment) {
+        this.attachPendingSoopDonationMessage(rawSenderId, comment);
+        this.addDanmaku(comment, user, { isMember, platform: 'soop' });
+      }
+      return;
+    }
+
+    if (opcode === '0109') {
+      // 收到 SOOP 房间自定义表情贴纸 / OGQ 贴纸 (SVC_OGQ_EMOTICON)
+      const rawParts = payload.split(SEPARATOR);
+      const parts = rawParts[0] === '' ? rawParts.slice(1) : rawParts;
+      const comment = parts[1] ? parts[1].replace(/\r/gi, '') : '';
+      const ogqId = parts[2] || '';
+      const ogqNumber = parts[3] || '1';
+      const senderId = String(parts[5] || '').replace(/\([^)]*\)/g, '').trim();
+      const user = parts[6] || senderId || '观众';
+      const flag = parts[7] || '';
+      const szExt = parts[11] || 'png';
+      const subMonth = Number(parts[12]) || 0;
+      const accSubMonth = Number(parts[15]) || 0;
+
+      const flagParts = String(flag).split('|');
+      const flag2 = Number(flagParts[1]) || 0;
+      const isTier = ((flag2 & (1 << 18)) !== 0) || ((flag2 & (1 << 19)) !== 0) || ((flag2 & (1 << 20)) !== 0);
+      const isMember = isTier || subMonth > 0 || accSubMonth > 0;
+
+      if (comment && senderId) {
+        this.attachPendingSoopDonationMessage(senderId, comment);
+      }
+
+      if (ogqId) {
+        const ext = szExt || 'png';
+        const stickerUrl = `https://ogq-sticker-global-cdn-z01.sooplive.com/sticker/${ogqId}/${ogqNumber}.${ext}`;
+        const fallbackUrl = `https://ogq-sticker-global-cdn-z01.afreecatv.com/sticker/${ogqId}/${ogqNumber}.${ext}`;
+        const escapeHtml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        const cleanComment = comment ? escapeHtml(comment.trim()) : '';
+        const stickerHtml = `<img class="danmaku-emoji danmaku-sticker" src="${stickerUrl}" alt="sticker" onerror="this.onerror=null;this.src='${fallbackUrl}';" />`;
+        const fullHtml = cleanComment ? `${cleanComment} ${stickerHtml}` : stickerHtml;
+
+        this.addDanmaku(fullHtml, user, {
+          isMember,
+          platform: 'soop',
+          isRawHtml: true
+        });
+      }
+      return;
+    }
+
+    // SOOP 打赏与订阅事件 (0018: 星球气球, 0033: 广告/中继气球, 0087: Adcon 广告气球, 0105: 视频气球, 0121: 任务气球, 0091/0093: 订阅, 0108: 赠送订阅)
+    if ((opcode === '0018' || opcode === '0033' || opcode === '0087' || opcode === '0105' || opcode === '0121' || opcode === '0091' || opcode === '0093' || opcode === '0108') && this.slot.superChatEngine) {
+      const rawParts = payload.split(SEPARATOR);
+      const parts = rawParts[0] === '' ? rawParts.slice(1) : rawParts;
+      const toAvatar = (uid) => (uid && uid.length >= 2
+        ? `https://profile.img.sooplive.com/LOGO/${uid.slice(0, 2).toLowerCase()}/${uid}/${uid}.jpg`
+        : '');
+
+      if (opcode === '0018') {
+        const rawSenderId = String(parts[1] || '').replace(/\([^)]*\)/g, '').trim();
+        const sender = parts[2] || rawSenderId || '观众';
+        const bjId = String(parts[0] || channelId || '').replace(/\([^)]*\)/g, '').trim();
+        const count = parseInt(parts[3], 10) || 1;
+        const fileName = String(parts[7] || '').replace(/\r/gi, '').trim();
+        const isDefault = Number(parts[8]) === 1 || !fileName;
+        const senderLanguage = String(parts[12] || 'ko_KR').trim();
+        const urlModify = String(parts[13] || '').trim();
+        const imageUrl = this.resolveSoopBalloonImage({ bjId, count, fileName, isDefault, senderLanguage, urlModify });
+        const scRecord = this.slot.superChatEngine.handleEvent({
+          type: 'donation',
+          platform: 'soop',
+          senderId: rawSenderId,
+          sender,
+          avatar: toAvatar(rawSenderId),
+          amount: count,
+          amountLabel: `별풍선 ${count.toLocaleString()}개`,
+          imageUrl,
+          message: ''
+        });
+        this.trackPendingSoopDonation(rawSenderId, scRecord);
+      } else if (opcode === '0033') {
+        const rawSenderId = String(parts[3] || '').replace(/\([^)]*\)/g, '').trim();
+        const sender = parts[4] || rawSenderId || '观众';
+        const bjId = String(parts[1] || channelId || '').replace(/\([^)]*\)/g, '').trim();
+        const count = parseInt(parts[5], 10) || parseInt(parts[3], 10) || 1;
+        const fileName = String(parts[8] || '').replace(/\r/gi, '').trim();
+        const isDefault = Number(parts[9]) === 1 || !fileName;
+        const senderLanguage = String(parts[13] || 'ko_KR').trim();
+        const urlModify = String(parts[14] || '').trim();
+        const imageUrl = this.resolveSoopBalloonImage({ bjId, count, fileName, isDefault, senderLanguage, urlModify });
+        const scRecord = this.slot.superChatEngine.handleEvent({
+          type: 'donation',
+          platform: 'soop',
+          senderId: rawSenderId,
+          sender,
+          avatar: toAvatar(rawSenderId),
+          amount: count,
+          amountLabel: `별풍선 ${count.toLocaleString()}개`,
+          imageUrl,
+          message: ''
+        });
+        this.trackPendingSoopDonation(rawSenderId, scRecord);
+      } else if (opcode === '0087') {
+        const rawSenderId = String(parts[2] || '').replace(/\([^)]*\)/g, '').trim();
+        const sender = parts[3] || rawSenderId || '观众';
+        const adMsg = String(parts[4] || parts[5] || parts[6] || '').replace(/\r/gi, '').trim();
+        const adTitle = String(parts[6] || '').replace(/\r/gi, '').trim();
+        const urlImg = String(parts[7] || '').replace(/\r/gi, '').trim();
+        const urlDefault = String(parts[8] || '').replace(/\r/gi, '').trim();
+        const senderLanguage = String(parts[16] || 'ko_KR').trim();
+        const urlModify = String(parts[17] || '').trim();
+        const imageUrl = this.resolveSoopAdconImage({ title: adTitle, urlImg, urlDefault, senderLanguage, urlModify });
+        const count = parseInt(parts[9], 10) || 0;
+        const scRecord = this.slot.superChatEngine.handleEvent({
+          type: 'donation',
+          platform: 'soop',
+          senderId: rawSenderId,
+          sender,
+          avatar: toAvatar(rawSenderId),
+          amount: count || 1,
+          amountLabel: count > 0 ? `애드벌룬 ${count.toLocaleString()}개` : '애드벌룬',
+          imageUrl,
+          message: adMsg
+        });
+        if (!adMsg) {
+          this.trackPendingSoopDonation(rawSenderId, scRecord);
+        }
+      } else if (opcode === '0105') {
+        const bjId = String(parts[1] || channelId || '').replace(/\([^)]*\)/g, '').trim();
+        const rawSenderId = String(parts[2] || '').replace(/\([^)]*\)/g, '').trim();
+        const sender = parts[3] || rawSenderId || '观众';
+        const count = parseInt(parts[4], 10) || 1;
+        const fileName = String(parts[12] || '').replace(/\r/gi, '').trim();
+        const isDefault = Number(parts[13]) === 1 || !fileName;
+        const imageUrl = this.resolveSoopBalloonImage({ bjId, count, fileName, isDefault }) || 'https://res.sooplive.com/new_player/items/m_video_balloon.png';
+        const scRecord = this.slot.superChatEngine.handleEvent({
+          type: 'donation',
+          platform: 'soop',
+          senderId: rawSenderId,
+          sender,
+          avatar: toAvatar(rawSenderId),
+          amount: count,
+          amountLabel: `영상풍선 ${count.toLocaleString()}개`,
+          imageUrl,
+          message: ''
+        });
+        this.trackPendingSoopDonation(rawSenderId, scRecord);
+      } else if (opcode === '0121') {
+        try {
+          const data = JSON.parse(parts[0] || '{}');
+          if (data && (data.type === 'GIFT' || data.type === 'CHALLENGE_GIFT')) {
+            const rawSenderId = String(data.user_id || '').replace(/\([^)]*\)/g, '').trim();
+            const sender = data.user_nick || rawSenderId || '观众';
+            const count = parseInt(data.gift_count, 10) || 1;
+            const missionLabel = data.type === 'CHALLENGE_GIFT' ? '도전미션' : '대결미션';
+            const missionTitle = String(data.title || '').trim();
+            const rawImg = data.image
+              ? (data.type === 'CHALLENGE_GIFT'
+                ? `https://res.sooplive.com/images/chat/mission/m_${data.image}.png`
+                : `https://res.sooplive.com/images/new_app/chat/mission/m_${data.image}.png`)
+              : '';
+            const scRecord = this.slot.superChatEngine.handleEvent({
+              type: 'donation',
+              platform: 'soop',
+              senderId: rawSenderId,
+              sender,
+              avatar: toAvatar(rawSenderId),
+              amount: count,
+              amountLabel: `${missionLabel} 별풍선 ${count.toLocaleString()}개`,
+              imageUrl: rawImg,
+              message: missionTitle
+            });
+            if (!missionTitle) {
+              this.trackPendingSoopDonation(rawSenderId, scRecord);
+            }
+          }
+        } catch (_) {}
+      } else if (opcode === '0091' || opcode === '0093') {
+        const rawSenderId = String(parts[1] || '').replace(/\([^)]*\)/g, '').trim();
+        const sender = parts[2] || rawSenderId || '观众';
+        const months = parseInt(parts[3], 10) || 1;
+        this.slot.superChatEngine.handleEvent({
+          type: 'subscription',
+          platform: 'soop',
+          senderId: rawSenderId,
+          sender,
+          avatar: toAvatar(rawSenderId),
+          amount: months,
+          amountLabel: `구독 ${months}개월`,
+          message: ''
+        });
+      } else if (opcode === '0108') {
+        const rawSenderId = String(parts[1] || '').replace(/\([^)]*\)/g, '').trim();
+        const sender = parts[2] || rawSenderId || '观众';
+        this.slot.superChatEngine.handleEvent({
+          type: 'gift',
+          platform: 'soop',
+          senderId: rawSenderId,
+          sender,
+          avatar: toAvatar(rawSenderId),
+          amount: 1,
+          amountLabel: '구독권 선물',
+          message: ''
+        });
+      }
+      return;
+    }
+
+    // 转发官方 SVC_GLOBAL_SUBTITLE (0136) 与备用字幕信令
+    if ((opcode === '0136' || opcode === '0122' || opcode === '0139') && this.slot.subtitleEngine?.enabled) {
+      const cleanParts = payload.split(SEPARATOR).filter(p => p !== '');
+      // cleanParts: [chno, bjId, lang, subtitle, timestamp, ...]
+      let lang = '';
+      let subText = '';
+      if (cleanParts.length >= 4) {
+        lang = cleanParts[2];
+        subText = cleanParts[3];
+      } else if (cleanParts.length >= 2) {
+        subText = cleanParts[cleanParts.length - 1];
+      } else if (cleanParts.length === 1) {
+        subText = cleanParts[0];
+      }
+      if (subText && typeof subText === 'string') {
+        console.log(`[KRStream] 窗口 #${this.slot.slotId} 收到 SOOP 官方实时字幕 [${lang}]: ${subText}`);
+        if (this.slot.subtitleEngine) {
+          this.slot.subtitleEngine.lastWsSubtitleTime = Date.now();
+          this.slot.subtitleEngine.handleSubtitleReceived(subText.trim(), lang, '');
+        }
+      }
+    }
+  }
+
   /**
    * 关闭次级双语辅助 WebSocket
    */
@@ -879,7 +1087,7 @@ export class DanmakuEngine {
     this.closeSecondarySocket();
     const data = streamData || this.slot.currentStreamData || this.slot.streamData;
     if (!data) return;
-    const { channelId, chatDomain, chatPort, chatNo } = data;
+    const { channelId, chatDomain, chatPort, chatNo, fanTicket, password } = data;
     if (!chatDomain || !chatPort || !chatNo) return;
 
     // 预加载当前主播的专属签名表情与官方默认表情
@@ -923,7 +1131,7 @@ export class DanmakuEngine {
             if (hasUuidHeader) {
               secUuid = text.slice(14, 50);
             }
-            const joinPayload = `${SEPARATOR}${chatNo}${SEPARATOR}${SEPARATOR}0${SEPARATOR}${SEPARATOR}${SEPARATOR}`;
+            const joinPayload = DanmakuEngine.buildSoopJoinPayload(chatNo, { fanTicket, password });
             ws.send(makePacket('0002', joinPayload));
           } else if (opcode === '0002') {
             // 进房成功，立即向服务端订阅次级语言 (langNum)
@@ -963,6 +1171,14 @@ export class DanmakuEngine {
     const headerUuid = hasUuidHeader ? text.slice(14, 50).trim() : '';
     const payload = hasUuidHeader ? text.slice(50) : text.slice(14);
     return { opcode, hasUuidHeader, headerUuid, payload };
+  }
+
+  static buildSoopJoinPayload(chatNo, { fanTicket = '', password = '' } = {}) {
+    const SEPARATOR = '\x0c';
+    const ftk = String(fanTicket || '');
+    const pwd = String(password || '');
+    const extra = pwd ? `log\x11\x12pwd\x11${pwd}\x12pver\x112\x12` : '';
+    return `${SEPARATOR}${chatNo}${SEPARATOR}${ftk}${SEPARATOR}0${SEPARATOR}${SEPARATOR}${extra}${SEPARATOR}`;
   }
 
   makeSoopPacket(opcode, payload, uuid = this.assignedUuid || '00000000-0000-0000-0000-000000000000') {
@@ -1176,65 +1392,7 @@ export class DanmakuEngine {
           if (cmd === 93102 && this.slot.superChatEngine) {
             const bdy = data.bdy || [];
             for (const item of bdy) {
-              let prof = null;
-              try {
-                if (item.profile) {
-                  prof = typeof item.profile === 'string' ? JSON.parse(item.profile) : item.profile;
-                }
-              } catch (e) {}
-
-              let extras = {};
-              try {
-                if (item.extras) {
-                  extras = typeof item.extras === 'string' ? JSON.parse(item.extras) : (item.extras || {});
-                }
-              } catch (e) {}
-
-              const msgType = Number(item.msgTypeCode || item.messageTypeCode || 0);
-              const isAnon = item.uid === 'anonymous' || extras.isAnonymous;
-              const sender = isAnon ? '匿名观众' : (prof?.nickname || extras?.nickname || '观众');
-              const avatar = isAnon ? '' : (prof?.profileImageUrl || '');
-              const payAmount = Number(extras?.payAmount) || 0;
-              const message = item.msg || '';
-
-              if (msgType === 11) {
-                const month = Number(extras?.month) || 1;
-                const tierLabel = extras?.tierName ? `${extras.tierName} ` : '';
-                this.slot.superChatEngine.handleEvent({
-                  type: 'subscription',
-                  platform: 'chzzk',
-                  sender,
-                  avatar,
-                  amount: month,
-                  amountLabel: `订阅 ${tierLabel}${month}个月`,
-                  message,
-                  time: item.ctime || Date.now()
-                });
-              } else if (msgType === 12) {
-                const qty = Number(extras?.quantity) || 1;
-                this.slot.superChatEngine.handleEvent({
-                  type: 'gift',
-                  platform: 'chzzk',
-                  sender,
-                  avatar,
-                  amount: qty,
-                  amountLabel: `赠送订阅 x${qty}`,
-                  message,
-                  time: item.ctime || Date.now()
-                });
-              } else if (msgType === 10 || msgType === 30 || payAmount > 0) {
-                const prefix = msgType === 30 ? '任务 ' : '';
-                this.slot.superChatEngine.handleEvent({
-                  type: 'donation',
-                  platform: 'chzzk',
-                  sender,
-                  avatar,
-                  amount: payAmount,
-                  amountLabel: `${prefix}${payAmount.toLocaleString()} 치즈`,
-                  message,
-                  time: item.ctime || Date.now()
-                });
-              }
+              this.processChzzkSuperChatItem(item);
             }
           }
         } catch (e) {}
@@ -1257,6 +1415,95 @@ export class DanmakuEngine {
       };
     } catch (e) {
       console.warn('[KRStream Danmaku] Chzzk 弹幕连接异常:', e);
+    }
+  }
+
+  /**
+   * 解析 Chzzk 93102 打赏 / 订阅 / 任务打赏消息
+   * 当主播在后台关闭“聊天打赏金额显示”时，服务端会将 payAmount 下发为 0
+   */
+  processChzzkSuperChatItem(item) {
+    if (!item || !this.slot?.superChatEngine) return;
+
+    let prof = null;
+    try {
+      if (item.profile) {
+        prof = typeof item.profile === 'string' ? JSON.parse(item.profile) : item.profile;
+      }
+    } catch (e) {}
+
+    let extras = {};
+    try {
+      if (item.extras) {
+        extras = typeof item.extras === 'string' ? JSON.parse(item.extras) : (item.extras || {});
+      }
+    } catch (e) {}
+
+    const msgType = Number(item.msgTypeCode || item.messageTypeCode || 0);
+    const isAnon = item.uid === 'anonymous' || extras.isAnonymous === true;
+    const sender = isAnon ? '匿名观众' : (prof?.nickname || extras?.nickname || '观众');
+    const avatar = isAnon ? '' : (prof?.profileImageUrl || '');
+    const payAmount = Number(extras?.payAmount ?? extras?.donationAmount ?? extras?.amount ?? 0) || 0;
+    const message = item.msg ?? item.content ?? '';
+
+    if (msgType === 11) {
+      const month = Number(extras?.month) || 1;
+      const tierLabel = extras?.tierName ? `${extras.tierName} ` : '';
+      return this.slot.superChatEngine.handleEvent({
+        type: 'subscription',
+        platform: 'chzzk',
+        sender,
+        avatar,
+        amount: month,
+        amountLabel: `订阅 ${tierLabel}${month}个月`,
+        message,
+        time: item.ctime || item.messageTime || Date.now()
+      });
+    }
+
+    if (msgType === 12) {
+      const qty = Number(extras?.quantity) || 1;
+      return this.slot.superChatEngine.handleEvent({
+        type: 'gift',
+        platform: 'chzzk',
+        sender,
+        avatar,
+        amount: qty,
+        amountLabel: `赠送订阅 x${qty}`,
+        message,
+        time: item.ctime || item.messageTime || Date.now()
+      });
+    }
+
+    const donationType = String(extras?.donationType || '').toUpperCase();
+    if (msgType === 10 || msgType === 30 || payAmount > 0 || Boolean(extras?.donationId) || Boolean(donationType)) {
+      const DONATION_TYPE_META = {
+        VIDEO: { prefix: '视频 ', hiddenLabel: '视频打赏' },
+        MISSION: { prefix: '任务 ', hiddenLabel: '任务打赏' },
+        MISSION_PARTICIPATION: { prefix: '任务 ', hiddenLabel: '任务打赏' },
+        PARTY: { prefix: '派对 ', hiddenLabel: '派对打赏' },
+        CHAT: { prefix: '', hiddenLabel: '치즈 후원' }
+      };
+      const typeKey = (donationType && DONATION_TYPE_META[donationType])
+        ? donationType
+        : (msgType === 30 ? 'MISSION' : 'CHAT');
+      const meta = DONATION_TYPE_META[typeKey] || DONATION_TYPE_META.CHAT;
+      const continuousDays = Number(extras?.continuousDonationDays) || 0;
+
+      const amountLabel = payAmount > 0
+        ? `${meta.prefix}${payAmount.toLocaleString()} 치즈`
+        : `${meta.hiddenLabel}${continuousDays > 1 ? ` · 连续${continuousDays}天` : ''}`;
+
+      return this.slot.superChatEngine.handleEvent({
+        type: 'donation',
+        platform: 'chzzk',
+        sender,
+        avatar,
+        amount: payAmount,
+        amountLabel,
+        message,
+        time: item.ctime || item.messageTime || Date.now()
+      });
     }
   }
 

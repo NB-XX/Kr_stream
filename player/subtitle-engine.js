@@ -35,6 +35,7 @@ export class SubtitleEngine {
   constructor(slot) {
     this.slot = slot;
     this.enabled = false;
+    this.supported = true;
     this.isBilingual = true;
     this.primaryLang = 'zh-CN';
     this.secondaryLang = 'ko';
@@ -337,6 +338,11 @@ export class SubtitleEngine {
   }
 
   showSettingsMenu(e) {
+    if (!this.supported || !this.isStreamSubtitleSupported(this.slot.currentStreamData || this.slot.streamData)) {
+      this.setSupported(false);
+      this.displayToast('该直播无字幕');
+      return;
+    }
     if (!this.menuEl || !this.btnEl) return;
     this.updateMenuUI();
 
@@ -358,6 +364,11 @@ export class SubtitleEngine {
   }
 
   toggleSettingsMenu(e) {
+    if (!this.supported || !this.isStreamSubtitleSupported(this.slot.currentStreamData || this.slot.streamData)) {
+      this.setSupported(false);
+      this.displayToast('该直播无字幕');
+      return;
+    }
     if (!this.menuEl) return;
     if (this.menuEl.classList.contains('active')) {
       this.hideSettingsMenu();
@@ -509,7 +520,79 @@ export class SubtitleEngine {
     this.slot.slotManager?.saveState();
   }
 
+  isStreamSubtitleSupported(streamData) {
+    if (!streamData) return true;
+    if (streamData.platform === 'chzzk') return false;
+    if (streamData.subtitlesSupported === false || streamData.isSubtitle === false) return false;
+    return true;
+  }
+
+  setSupported(isSupported) {
+    this.supported = Boolean(isSupported);
+    if (!this.supported) {
+      this.enabled = false;
+      this.hideSettingsMenu();
+      this.stop();
+    }
+    this.updateButtonState();
+  }
+
+  async checkStreamSupport(streamData) {
+    const baseSupported = this.isStreamSubtitleSupported(streamData);
+    this.setSupported(baseSupported);
+    if (!baseSupported || !streamData || streamData.platform !== 'cime' || !streamData.channelId) {
+      return baseSupported;
+    }
+
+    const cleanSlug = String(streamData.channelId).replace(/^@/, '').trim();
+    if (!cleanSlug) return true;
+
+    try {
+      const res = await fetch(`https://ci.me/api/app/live-captions/${encodeURIComponent(cleanSlug)}`, {
+        headers: {
+          'Origin': 'https://ci.me',
+          'Referer': `https://ci.me/@${cleanSlug}`
+        }
+      });
+      if (this.slot.currentStreamData && (this.slot.currentStreamData.channelId !== streamData.channelId || this.slot.currentStreamData.platform !== streamData.platform)) {
+        return this.supported;
+      }
+      if (res.status === 400 || res.status === 404) {
+        streamData.subtitlesSupported = false;
+        streamData.isSubtitle = false;
+        if (this.slot.currentStreamData) {
+          this.slot.currentStreamData.subtitlesSupported = false;
+          this.slot.currentStreamData.isSubtitle = false;
+        }
+        this.setSupported(false);
+        return false;
+      }
+      if (res.ok) {
+        const json = await res.json().catch(() => null);
+        if (json?.code === 400 || json?.code === 404) {
+          streamData.subtitlesSupported = false;
+          streamData.isSubtitle = false;
+          if (this.slot.currentStreamData) {
+            this.slot.currentStreamData.subtitlesSupported = false;
+            this.slot.currentStreamData.isSubtitle = false;
+          }
+          this.setSupported(false);
+          return false;
+        }
+      }
+    } catch (_) {}
+
+    return this.supported;
+  }
+
   toggle() {
+    const streamData = this.slot.currentStreamData || this.slot.streamData;
+    if (!this.supported || !this.isStreamSubtitleSupported(streamData)) {
+      this.setSupported(false);
+      this.displayToast('该直播无字幕');
+      return;
+    }
+
     this.enabled = !this.enabled;
     this.updateButtonState();
 
@@ -524,13 +607,29 @@ export class SubtitleEngine {
 
   updateButtonState() {
     if (this.btnEl) {
-      if (this.enabled) {
-        this.btnEl.classList.add('active');
-        this.btnEl.title = '字幕 (右键设置)';
-      } else {
+      if (!this.supported) {
         this.btnEl.classList.remove('active');
+        this.btnEl.classList.add('disabled');
+        this.btnEl.setAttribute('aria-disabled', 'true');
+        this.btnEl.title = '该直播无字幕';
+      } else {
+        this.btnEl.classList.remove('disabled');
+        this.btnEl.removeAttribute('aria-disabled');
+        if (this.enabled) {
+          this.btnEl.classList.add('active');
+        } else {
+          this.btnEl.classList.remove('active');
+        }
         this.btnEl.title = '字幕 (右键设置)';
       }
+    }
+    const pipBtn = this.slot?.pipWindow && !this.slot.pipWindow.closed
+      ? this.slot.pipWindow.document.getElementById('pip-btn-subs')
+      : null;
+    if (pipBtn) {
+      pipBtn.classList.toggle('disabled', !this.supported);
+      pipBtn.classList.toggle('active', Boolean(this.supported && this.enabled));
+      pipBtn.title = this.supported ? '切换字幕' : '该直播无字幕';
     }
   }
 
@@ -543,7 +642,12 @@ export class SubtitleEngine {
       }
       return;
     }
+    if (!this.isStreamSubtitleSupported(streamData)) {
+      this.setSupported(false);
+      return;
+    }
 
+    this.supported = true;
     this.enabled = true;
     this.updateButtonState();
 
@@ -555,7 +659,6 @@ export class SubtitleEngine {
         this.startSoopCaptions(streamData);
         break;
       default:
-        // 其他暂无官方字幕流的平台保持纯净静默，绝不调用用户麦克风
         break;
     }
   }
@@ -834,9 +937,25 @@ export class SubtitleEngine {
             'Referer': `https://ci.me/@${cleanSlug}`
           }
         });
+        if (res.status === 400 || res.status === 404) {
+          if (this.slot.currentStreamData) {
+            this.slot.currentStreamData.subtitlesSupported = false;
+            this.slot.currentStreamData.isSubtitle = false;
+          }
+          this.setSupported(false);
+          return;
+        }
         if (!res.ok) return;
 
         const json = await res.json();
+        if (json?.code === 400 || json?.code === 404) {
+          if (this.slot.currentStreamData) {
+            this.slot.currentStreamData.subtitlesSupported = false;
+            this.slot.currentStreamData.isSubtitle = false;
+          }
+          this.setSupported(false);
+          return;
+        }
         if (json && json.data && Array.isArray(json.data.items) && json.data.items.length > 0) {
           const items = json.data.items;
 
@@ -933,7 +1052,7 @@ export class SubtitleEngine {
           bid: channelId,
           bno: '',
           type: 'live',
-          pwd: '',
+          pwd: streamData.password || '',
           player_type: 'html5',
           stream_type: 'common',
           quality: 'original',

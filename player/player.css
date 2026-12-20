@@ -1174,6 +1174,36 @@ video {
   letter-spacing: 0.04em;
 }
 
+/* 会员限定与密码房标识标签 */
+.stream-restrict-tag {
+  font-size: 9px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  line-height: 14px;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
+.stream-restrict-tag.sub-only {
+  color: #a855f7;
+  background: rgba(168, 85, 247, 0.14);
+  border: 1px solid rgba(168, 85, 247, 0.4);
+}
+
+.stream-restrict-tag.pwd-only {
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+}
+
+.stream-restrict-tag.geo-only {
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+
 /* 卡片右键与 CDN 快捷选择弹出菜单 */
 .card-context-menu {
   position: fixed;
@@ -1400,6 +1430,15 @@ video {
   border-color: rgba(34, 197, 94, 0.4) !important;
   background: rgba(34, 197, 94, 0.08) !important;
   font-weight: 600;
+}
+
+.btn-subs.disabled,
+.btn-subs.disabled:hover {
+  color: var(--fg-dim) !important;
+  border-color: var(--border-subtle) !important;
+  background: transparent !important;
+  opacity: 0.38 !important;
+  cursor: not-allowed !important;
 }
 
 .btn-danmaku {
@@ -2532,6 +2571,55 @@ video {
 
 .prefs-select:focus {
   border-color: var(--accent-primary);
+}
+
+/* 房间密码输入弹窗 */
+.room-pwd-modal-box {
+  width: 320px;
+  max-width: 92vw;
+}
+
+.room-pwd-modal-body {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.room-pwd-target {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.room-pwd-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-default);
+  color: var(--fg-primary);
+  border-radius: var(--radius-xs);
+  padding: 7px 10px;
+  font-size: 12px;
+  outline: none;
+}
+
+.room-pwd-input:focus {
+  border-color: var(--accent-primary);
+}
+
+.room-pwd-error {
+  font-size: 11px;
+  color: #f87171;
+  line-height: 1.3;
+}
+
+.room-pwd-modal-footer {
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 /* ===================================================================

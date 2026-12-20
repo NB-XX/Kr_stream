@@ -277,12 +277,13 @@ export class SuperChatEngine {
   }
 
   handleEvent(rawEvent) {
-    if (!rawEvent) return;
+    if (!rawEvent) return null;
     const tier = SuperChatEngine.getYouTubeTier(rawEvent);
     const record = {
       id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       type: rawEvent.type || 'donation', // 'donation' | 'subscription' | 'gift'
       platform: rawEvent.platform || this.slot.currentStreamData?.platform || 'chzzk',
+      senderId: String(rawEvent.senderId || '').trim(),
       sender: String(rawEvent.sender || '观众').trim(),
       avatar: rawEvent.avatar || '',
       amount: Number(rawEvent.amount ?? rawEvent.rawAmount) || 0,
@@ -306,6 +307,47 @@ export class SuperChatEngine {
     if (this.enabled) {
       this.showFloatingCard(record);
     }
+    return record;
+  }
+
+  updateEventMessage(scId, message) {
+    const cleanMsg = String(message || '').trim();
+    if (!scId || !cleanMsg) return false;
+
+    const record = this.history.find((item) => item.id === scId);
+    if (!record) return false;
+
+    record.message = cleanMsg;
+
+    if (this.overlayEl) {
+      const cards = this.overlayEl.querySelectorAll('.yt-sc-card');
+      for (const card of cards) {
+        if (card.dataset?.scId !== scId) continue;
+        let bodyEl = card.querySelector('.yt-sc-body');
+        if (!bodyEl) {
+          bodyEl = document.createElement('div');
+          bodyEl.className = 'yt-sc-body';
+          bodyEl.style.background = record.tier.bodyBg;
+          bodyEl.style.color = record.tier.textColor;
+          card.appendChild(bodyEl);
+        }
+        let msgEl = bodyEl.querySelector('.yt-sc-msg');
+        if (!msgEl) {
+          msgEl = document.createElement('div');
+          msgEl.className = 'yt-sc-msg';
+          bodyEl.appendChild(msgEl);
+        }
+        msgEl.textContent = cleanMsg;
+      }
+      if (this.scListEl) {
+        this.scListEl.scrollTop = this.scListEl.scrollHeight;
+      }
+    }
+
+    if (this.panelEl?.classList.contains('active')) {
+      this.renderHistoryPanel();
+    }
+    return true;
   }
 
   buildCardHtml(record, isHistory = false) {
@@ -361,6 +403,7 @@ export class SuperChatEngine {
 
     const card = document.createElement('div');
     card.className = `yt-sc-card ${record.tier.name}`;
+    card.dataset.scId = record.id;
     card.innerHTML = this.buildCardHtml(record, false);
 
     const closeBtn = card.querySelector('.yt-sc-close');

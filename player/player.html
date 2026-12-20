@@ -283,6 +283,35 @@
         </div>
       </div>
     </div>
+
+    <!-- SOOP 密码房输入弹窗 -->
+    <div class="modal-overlay" id="modal-room-password" style="display:none;">
+      <div class="modal-box room-pwd-modal-box">
+        <div class="modal-header">
+          <div class="modal-title">房间密码</div>
+          <button class="btn-icon" id="btn-close-room-pwd">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M4 4l8 8M12 4l-8 8"/>
+            </svg>
+          </button>
+        </div>
+        <div class="modal-body room-pwd-modal-body">
+          <div class="room-pwd-target" id="room-pwd-target"></div>
+          <input
+            type="password"
+            id="room-pwd-input"
+            class="room-pwd-input"
+            placeholder="输入密码"
+            autocomplete="off"
+          />
+          <div class="room-pwd-error" id="room-pwd-error" style="display:none;"></div>
+        </div>
+        <div class="modal-footer room-pwd-modal-footer">
+          <button class="btn-secondary" id="btn-cancel-room-pwd">取消</button>
+          <button class="btn-primary" id="btn-submit-room-pwd">进入</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script type="module" src="player.js"></script>

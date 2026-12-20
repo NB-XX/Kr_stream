@@ -69,7 +69,7 @@ export class AccountManager {
     try {
       const extensionId = chrome.runtime.id;
       const rulesToAdd = [];
-      const ruleIdsToRemove = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010, 10011, 10012, 10013, 10014];
+      const ruleIdsToRemove = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010, 10011, 10012, 10013, 10014, 10015];
 
       // 1. Chzzk API 动态凭证注入规则 (Rule 10001 & Rule 10014)
       const chzzkCookie = await this.getCookieString(['naver.com', 'chzzk.naver.com']);
@@ -131,7 +131,7 @@ export class AccountManager {
           requestHeaders: soopComHeaders
         },
         condition: {
-          regexFilter: '^https://(?:api|myapi|chapi|live|login)[.]sooplive[.](?:com|co[.]kr)/(?:api/|station|favorite|preferbj)',
+          regexFilter: '^https://(?:api|api-channel|myapi|chapi|live|login)[.]sooplive[.](?:com|co[.]kr)/(?:api/|v1[.]1/|station|favorite|preferbj)',
           initiatorDomains: [extensionId],
           resourceTypes: ['xmlhttprequest', 'other']
         }
@@ -358,6 +358,32 @@ export class AccountManager {
         }
       });
 
+      // 12. CI.ME 全域请求 Origin/Referer 与凭证模式 CORS 放行规则 (Rule 10015)
+      // 优先级高于 Rule 10010 (30)，确保 CI.ME API 与 4K UHD (withCredentials=true) HLS 切片在 Chrome 扩展环境下通过 CORS 校验，
+      // 且不覆盖 Cookie 请求头，以保留 /api/app/streams/sign-cookie 下发的路径签名 CloudFront-* Cookie。
+      rulesToAdd.push({
+        id: 10015,
+        priority: 35,
+        action: {
+          type: 'modifyHeaders',
+          requestHeaders: [
+            { header: 'Origin', operation: 'set', value: 'https://ci.me' },
+            { header: 'Referer', operation: 'set', value: 'https://ci.me/' }
+          ],
+          responseHeaders: [
+            { header: 'access-control-allow-origin', operation: 'set', value: `chrome-extension://${extensionId}` },
+            { header: 'access-control-allow-credentials', operation: 'set', value: 'true' },
+            { header: 'access-control-allow-methods', operation: 'set', value: 'GET, POST, HEAD, OPTIONS' },
+            { header: 'access-control-allow-headers', operation: 'set', value: 'Content-Type, Accept, Authorization, Range, X-Requested-With' }
+          ]
+        },
+        condition: {
+          urlFilter: '||ci.me',
+          initiatorDomains: [extensionId],
+          resourceTypes: ['xmlhttprequest', 'media', 'other']
+        }
+      });
+
       await chrome.declarativeNetRequest.updateDynamicRules({
         removeRuleIds: ruleIdsToRemove,
         addRules: rulesToAdd
@@ -521,7 +547,7 @@ export class AccountManager {
 
   /**
    * 拉取 SOOP 关注主播列表
-   * 优先使用网页端主流 preferbjOnLnbController 接口，兼容传统 favorite 接口
+   * 优先使用网页端主流 preferbjOnLnbController 接口，并并行/补充 favorite 与 station 信息以获取会员限定与密码状态
    */
   static async fetchSoopFollowings() {
     await this.setupAllDynamicRules().catch(() => {});
@@ -535,42 +561,76 @@ export class AccountManager {
       'https://myapi.afreecatv.com/api/favorite'
     ];
 
+    const extractList = (json) => {
+      if (json && json.RESULT === 1 && json.DATA && Array.isArray(json.DATA.streamer_list)) {
+        return json.DATA.streamer_list;
+      }
+      if (json && (Array.isArray(json.data) || Array.isArray(json.list) || Array.isArray(json))) {
+        return json.data || json.list || json;
+      }
+      if (json && json.code === 0 && Array.isArray(json.data)) {
+        return json.data;
+      }
+      return null;
+    };
+
+    const getOrigin = (apiUrl) => apiUrl.includes('.co.kr')
+      ? 'https://www.sooplive.co.kr'
+      : (apiUrl.includes('afreecatv') ? 'https://www.afreecatv.com' : 'https://www.sooplive.com');
+
+    const fetchEndpoint = async (apiUrl) => {
+      const origin = getOrigin(apiUrl);
+      const res = await fetch(apiUrl, {
+        headers: {
+          'Origin': origin,
+          'Referer': origin + '/',
+          'Accept': 'application/json, text/plain, */*'
+        },
+        credentials: 'include'
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const json = await res.json();
+      const extracted = extractList(json);
+      if (!extracted) {
+        throw new Error('Unexpected SOOP following payload');
+      }
+      return { apiUrl, list: extracted };
+    };
+
+    // 并行拉取主列表与 myapi favorite (favorite 的 broad_info 包含 subscription_only / is_password / is_subtitle)
     let lastError = null;
     let list = null;
+    let usedFavoriteDirectly = false;
+    const favBroadMap = new Map();
+
+    const favPromise = fetchEndpoint('https://myapi.sooplive.com/api/favorite')
+      .then((res) => {
+        for (const favItem of res.list) {
+          const uid = String(favItem.user_id || '').trim();
+          const bi = Array.isArray(favItem.broad_info) ? favItem.broad_info[0] : favItem.broad_info;
+          if (uid && bi) favBroadMap.set(uid, bi);
+        }
+        return res.list;
+      })
+      .catch(() => null);
 
     for (const apiUrl of candidateEndpoints) {
-      try {
-        const origin = apiUrl.includes('.co.kr')
-          ? 'https://www.sooplive.co.kr'
-          : (apiUrl.includes('afreecatv') ? 'https://www.afreecatv.com' : 'https://www.sooplive.com');
-
-        const res = await fetch(apiUrl, {
-          headers: {
-            'Origin': origin,
-            'Referer': origin + '/',
-            'Accept': 'application/json, text/plain, */*'
-          },
-          credentials: 'include'
-        });
-
-        if (res.ok) {
-          const json = await res.json();
-          // 适配 preferbjOnLnbController.php 接口
-          if (json && json.RESULT === 1 && json.DATA && Array.isArray(json.DATA.streamer_list)) {
-            list = json.DATA.streamer_list;
-            break;
-          }
-          // 适配传统 favorite 接口
-          if (json && (Array.isArray(json.data) || Array.isArray(json.list) || Array.isArray(json))) {
-            list = json.data || json.list || json;
-            break;
-          } else if (json && json.code === 0 && Array.isArray(json.data)) {
-            list = json.data;
-            break;
-          }
-        } else {
-          lastError = new Error(`HTTP ${res.status}`);
+      if (apiUrl === 'https://myapi.sooplive.com/api/favorite') {
+        const favList = await favPromise;
+        if (favList) {
+          list = favList;
+          usedFavoriteDirectly = true;
+          break;
         }
+        continue;
+      }
+      try {
+        const result = await fetchEndpoint(apiUrl);
+        list = result.list;
+        usedFavoriteDirectly = result.apiUrl.includes('/favorite');
+        break;
       } catch (err) {
         lastError = err;
       }
@@ -580,17 +640,23 @@ export class AccountManager {
       throw new Error(`SOOP 关注列表获取失败 (${lastError?.message || '未授权'})，请确认已在网页端登录 SOOP (sooplive.com)`);
     }
 
-    return list.map((item) => {
+    if (!usedFavoriteDirectly) {
+      await favPromise;
+    }
+
+    const mapped = list.map((item) => {
+      const cleanUserId = (item.user_id || '').trim();
+      const rawBInfo = Array.isArray(item.broad_info) ? item.broad_info[0] : item.broad_info;
+      const bInfo = rawBInfo || favBroadMap.get(cleanUserId) || null;
+
       // 兼容 preferbj 接口 (broad_no: '0' 为未开播) 与传统 favorite 接口
       const broadNo = (item.broad_no && item.broad_no !== '0')
         ? String(item.broad_no)
-        : (item.broad_info?.broad_no ? String(item.broad_info.broad_no) : '');
+        : (bInfo?.broad_no ? String(bInfo.broad_no) : '');
       const isLive = Boolean(broadNo || item.is_live);
 
       let streamer = item.user_nick || item.user_id;
       try { streamer = decodeURIComponent(streamer); } catch (_) {}
-
-      const cleanUserId = (item.user_id || '').trim();
 
       // 主播真实个人头像 (Avatar)
       let avatar = item.profile_image || item.user_profile || item.emblem_img_url || '';
@@ -610,14 +676,14 @@ export class AccountManager {
       let viewers = 0;
       if (item.view_cnt !== undefined && item.view_cnt !== '') {
         viewers = parseInt(String(item.view_cnt).replace(/,/g, ''), 10) || 0;
-      } else if (item.broad_info?.total_view_cnt) {
-        viewers = item.broad_info.total_view_cnt;
+      } else if (bInfo?.total_view_cnt || bInfo?.current_sum_viewer) {
+        viewers = parseInt(String(bInfo.total_view_cnt || bInfo.current_sum_viewer), 10) || 0;
       }
 
       // 直播标题 (优先中文翻译/原文)
-      const title = item.broad_title_translate || item.broad_title || item.station_name || item.broad_info?.broad_title || '';
+      const title = item.broad_title_translate || item.broad_title || item.station_name || bInfo?.broad_title || '';
 
-      const rawBroadStart = item.broad_start || item.broad_info?.broad_start || '';
+      const rawBroadStart = item.broad_start || bInfo?.broad_start || '';
       let openTime = 0;
       if (rawBroadStart) {
         const iso = rawBroadStart.includes('T') ? rawBroadStart : rawBroadStart.replace(' ', 'T');
@@ -626,11 +692,18 @@ export class AccountManager {
         openTime = (!isNaN(t) && t > 0) ? t : 0;
       }
 
-      const rawCate = String(item.cate_no || item.broad_info?.cate_no || item.cate || '').trim();
+      const rawCate = String(item.cate_no || bInfo?.cate_no || item.cate || '').trim();
       let category = item.cate_name || '';
       if (rawCate && (!category || category === 'Live')) {
         category = SOOP_CATEGORY_MAP[rawCate] || category;
       }
+
+      const subOnlyVal = bInfo?.subscription_only ?? item.subscription_only ?? 0;
+      const subscriptionOnly = Boolean(Number(subOnlyVal) > 0);
+      const pwdFlag = item.is_password !== undefined && String(item.is_password) !== '0' && String(item.is_password) !== 'false' && Boolean(item.is_password);
+      const isPassword = Boolean(pwdFlag || bInfo?.is_password);
+      const hasSubMeta = bInfo?.is_subtitle !== undefined ? bInfo.is_subtitle : item.is_subtitle;
+      const isSubtitle = hasSubMeta !== undefined ? Boolean(hasSubMeta) : true;
 
       return {
         platform: 'soop',
@@ -642,6 +715,12 @@ export class AccountManager {
         viewers: viewers,
         openTime: openTime,
         openDate: rawBroadStart,
+        subscriptionOnly: subscriptionOnly,
+        isPassword: isPassword,
+        geoRestricted: false,
+        isSubtitle: isSubtitle,
+        subtitlesSupported: isSubtitle,
+        _needsStationEnrich: Boolean(isLive && cleanUserId && (!bInfo || bInfo.subscription_only === undefined)),
         thumbnail: avatar, // 卡片头像统一展示主播个人头像，避免显示16:9的直播截图
         avatar: avatar,
         liveThumb: liveThumb,
@@ -650,6 +729,123 @@ export class AccountManager {
         updatedAt: Date.now()
       };
     });
+
+    // 对缺少 favorite broad_info 的开播主播补充 station 状态 (含 subscription_only / is_password / openTime)
+    const needEnrich = mapped.filter((m) => m._needsStationEnrich);
+    if (needEnrich.length > 0) {
+      await Promise.allSettled(
+        needEnrich.map(async (item) => {
+          try {
+            const stRes = await fetch(`https://chapi.sooplive.com/api/${encodeURIComponent(item.channelId)}/station`, {
+              headers: {
+                'Origin': 'https://www.sooplive.com',
+                'Referer': `https://ch.sooplive.com/${item.channelId}`,
+                'Accept': 'application/json'
+              },
+              credentials: 'include'
+            });
+            if (!stRes.ok) return;
+            const stationJson = await stRes.json().catch(() => null);
+            const broad = stationJson?.broad;
+            if (!broad) return;
+            if (broad.subscription_only !== undefined) {
+              item.subscriptionOnly = Boolean(Number(broad.subscription_only) > 0);
+            }
+            if (broad.is_password !== undefined) {
+              item.isPassword = Boolean(item.isPassword || broad.is_password);
+            }
+            if (!item.openTime && broad.broad_start) {
+              const iso = broad.broad_start.includes('T') ? broad.broad_start : broad.broad_start.replace(' ', 'T');
+              const withTz = iso.includes('+') || iso.includes('Z') ? iso : `${iso}+09:00`;
+              const t = new Date(withTz).getTime();
+              if (!isNaN(t) && t > 0) {
+                item.openTime = t;
+                item.openDate = broad.broad_start;
+              }
+            }
+          } catch (_) {}
+        })
+      );
+    }
+
+    // 对未开播的 SOOP 主播通过频道主页接口做二次校验（识别海外无版权/区域受限开播）
+    const offlineItems = mapped.filter((m) => !m.isLive && m.channelId);
+    if (offlineItems.length > 0) {
+      let cursor = 0;
+      const concurrency = Math.min(8, offlineItems.length);
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (cursor < offlineItems.length) {
+          const item = offlineItems[cursor++];
+          try {
+            const res = await fetch(
+              `https://api-channel.sooplive.com/v1.1/channel/${encodeURIComponent(item.channelId)}/home/section/broad`,
+              {
+                headers: {
+                  'Origin': 'https://www.sooplive.com',
+                  'Referer': 'https://www.sooplive.com/',
+                  'Accept': 'application/json, text/plain, */*'
+                },
+                credentials: 'include'
+              }
+            );
+            if (!res || !res.ok) continue;
+            let broad = null;
+            if (typeof res.text === 'function') {
+              const rawText = (await res.text()).trim();
+              if (!rawText) continue;
+              try {
+                broad = JSON.parse(rawText);
+              } catch (_) {
+                continue;
+              }
+            } else if (typeof res.json === 'function') {
+              broad = await res.json().catch(() => null);
+            }
+            if (!broad || !broad.broadNo || String(broad.broadNo) === '0') continue;
+
+            item.isLive = true;
+            item.geoRestricted = true;
+            item.broadNo = String(broad.broadNo);
+            item.title = broad.broadTitleTranslate || broad.broadTitle || item.title || '';
+            item.viewers = parseInt(String(broad.currentSumViewer ?? broad.totalViewCnt ?? 0).replace(/,/g, ''), 10) || 0;
+            item.liveThumb = `https://liveimg.sooplive.com/m/${item.broadNo}`;
+
+            if (broad.broadStart) {
+              const iso = broad.broadStart.includes('T') ? broad.broadStart : broad.broadStart.replace(' ', 'T');
+              const withTz = iso.includes('+') || iso.includes('Z') ? iso : `${iso}+09:00`;
+              const t = new Date(withTz).getTime();
+              if (!isNaN(t) && t > 0) {
+                item.openTime = t;
+                item.openDate = broad.broadStart;
+              }
+            }
+
+            if (broad.subscriptionOnly !== undefined) {
+              item.subscriptionOnly = Boolean(Number(broad.subscriptionOnly) > 0);
+            }
+            if (broad.isPassword !== undefined) {
+              item.isPassword = Boolean(item.isPassword || broad.isPassword);
+            }
+            if (broad.broadCateNo !== undefined && broad.broadCateNo !== null) {
+              item.cateNo = String(broad.broadCateNo);
+            }
+            item.category = broad.categoryName
+              || (Array.isArray(broad.categoryTags) && broad.categoryTags[0])
+              || (item.cateNo && SOOP_CATEGORY_MAP[item.cateNo])
+              || item.category
+              || '';
+            item.updatedAt = Date.now();
+          } catch (_) {}
+        }
+      });
+      await Promise.allSettled(workers);
+    }
+
+    for (const item of mapped) {
+      delete item._needsStationEnrich;
+    }
+
+    return mapped;
   }
 
   /**
@@ -699,6 +895,8 @@ export class AccountManager {
         streamer: ch.channelName || 'Chzzk 主播',
         isLive: isOpen,
         hasTimeMachine: Boolean(liveInfo.timeMachine),
+        isSubtitle: false,
+        subtitlesSupported: false,
         title: liveInfo.liveTitle || '',
         viewers: liveInfo.concurrentUserCount || 0,
         openDate: rawOpen,
@@ -736,11 +934,20 @@ export class AccountManager {
       if (!isNaN(t) && t > 0) openTime = t;
     }
 
+    const canLiveCaption = channelObj.canLiveCaption ?? liveObj?.canLiveCaption ?? ch.canLiveCaption;
+    const subtitlesSupported = canLiveCaption !== undefined ? Boolean(canLiveCaption) : true;
+    const viewAccess = liveObj?.viewAccess || ch.viewAccess || null;
+    const subscriptionOnly = Boolean(viewAccess && (Number(viewAccess.minTier) > 0 || viewAccess.type === 'SUBSCRIBER_ONLY'));
+
     return {
       platform: 'cime',
       channelId: slug,
       streamer: channelObj.name || ch.name || slug,
       isLive: isLive,
+      isSubtitle: subtitlesSupported,
+      subtitlesSupported: subtitlesSupported,
+      subscriptionOnly: subscriptionOnly,
+      isPassword: false,
       title: liveObj?.title || channelObj.description || '',
       category: liveObj?.category?.name || '',
       viewers: liveObj?.curViewerCnt || liveObj?.viewers || 0,

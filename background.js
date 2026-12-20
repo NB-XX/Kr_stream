@@ -13,6 +13,8 @@ AccountManager.setupAllDynamicRules().catch(() => {});
 // 监听浏览器 Cookie 变动，当 SOOP / Naver 登录态变化时自动热更新动态凭证规则
 if (typeof chrome !== 'undefined' && chrome.cookies?.onChanged) {
   chrome.cookies.onChanged.addListener((changeInfo) => {
+    const cookieName = changeInfo?.cookie?.name || '';
+    if (cookieName.startsWith('CloudFront-')) return;
     const domain = changeInfo?.cookie?.domain || '';
     if (domain.includes('sooplive') || domain.includes('afreecatv') || domain.includes('naver') || domain.includes('ci.me')) {
       AccountManager.setupAllDynamicRules().catch(() => {});
@@ -50,6 +52,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   switch (action) {
     case 'RESOLVE_STREAM':
       StreamResolver.resolve(payload.input, payload.options)
+        .then((result) => sendResponse({ success: true, data: result }))
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+
+    case 'SIGN_CIME_UHD_COOKIE':
+      StreamResolver.signCimeUhdCookie(payload?.channelId)
         .then((result) => sendResponse({ success: true, data: result }))
         .catch((err) => sendResponse({ success: false, error: err.message }));
       return true;
