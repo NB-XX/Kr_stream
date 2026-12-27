@@ -3,7 +3,7 @@
   "name": "KRStream",
   "short_name": "KRStream",
   "version": "1.5.0",
-  "description": "面向 SOOP、Chzzk、CI.ME 平台的独立多屏流媒体播放器，支持多路同屏、原生实时双语字幕、弹幕表情渲染、独立 CDN 调度与时光机回看。",
+  "description": "面向 SOOP、Chzzk、CI.ME 的独立多屏直播与录播播放器，支持实时双语字幕、弹幕表情、多屏音频同步、合播同视角、直播从头下载与无损剪辑。",
   "permissions": [
     "storage",
     "cookies",
