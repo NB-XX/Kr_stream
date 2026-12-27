@@ -1571,6 +1571,1470 @@ async function runTests() {
   );
   console.log('  Pass: CI.ME 4K UHD stream resolution, sign-cookie, variant parser, and player/DNR plumbing verified.');
 
+  console.log('[Test 29] SOOP Full-Length Archive Downloader & Video Right-Click Menu');
+  const dlMod = await import('../player/soop-archive-downloader.js');
+
+  // a. Target parsing
+  assert.deepStrictEqual(dlMod.parseSoopTarget('https://play.sooplive.com/gosegu2/299563851'), { bjId: 'gosegu2', broadNo: '299563851' });
+  assert.deepStrictEqual(dlMod.parseSoopTarget('https://play.sooplive.co.kr/gosegu2'), { bjId: 'gosegu2', broadNo: null });
+  assert.deepStrictEqual(dlMod.parseSoopTarget('gosegu2'), { bjId: 'gosegu2', broadNo: null });
+  assert.strictEqual(dlMod.parseSoopTarget('https://example.com/foo'), null);
+
+  // b. Master & Byte-Range fMP4 M3U8 parsing + canonical dedup across rotating query tokens
+  const masterPl = dlMod.parseM3u8(`#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1280x720,NAME="hd4k"
+mid.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=8320000,RESOLUTION=1920x1080,NAME="original"
+orig.m3u8`, 'https://vod-archive-fmp4-kr-cdn-z01.sooplive.com/fvod/20261225/851/299563851/FRAG_1.m3u8');
+  assert.strictEqual(masterPl.isMaster, true);
+  assert.strictEqual(dlMod.selectVariant(masterPl.variants, 'best').name, 'original');
+  assert.strictEqual(dlMod.selectVariant(masterPl.variants, '720p').name, 'hd4k');
+
+  const brPl1 = dlMod.parseM3u8(`#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-MAP:URI="FRAG_1_orig.mp4?o=0&n=10",BYTERANGE="10@0"
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:12@10
+FRAG_1_orig.mp4?o=10&n=12&ut=1
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:14
+FRAG_1_orig.mp4?ut=1`, 'https://cdn-a.sooplive.com/fvod/FRAG_1_orig.m3u8');
+  const brPl2 = dlMod.parseM3u8(`#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-MAP:URI="FRAG_1_orig.mp4?o=0&n=10",BYTERANGE="10@0"
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:12@10
+FRAG_1_orig.mp4?o=10&n=12&ut=2`, 'https://cdn-b.sooplive.com/fvod/FRAG_1_orig.m3u8');
+  assert.strictEqual(brPl1.segments.length, 2);
+  assert.deepStrictEqual(brPl1.segments[0].byteRange, { length: 12, offset: 10 });
+  assert.deepStrictEqual(brPl1.segments[1].byteRange, { length: 14, offset: 22 });
+  assert.strictEqual(brPl1.segments[0].canonicalKey, brPl2.segments[0].canonicalKey);
+
+  // c. Mock growing archive + HTTP 416 stale cache-buster + pause/resume truncation + ordered write
+  const initBytes = new Uint8Array(Buffer.from('INIT012345'));
+  const seg0Bytes = new Uint8Array(Buffer.from('SEG0_AAAAAAA'));
+  const seg1Bytes = new Uint8Array(Buffer.from('SEG1_BBBBBBBBB'));
+  const seg2Bytes = new Uint8Array(Buffer.from('SEG2_CCCCCCCCCC'));
+  const fullFile = new Uint8Array(initBytes.length + seg0Bytes.length + seg1Bytes.length + seg2Bytes.length);
+  fullFile.set(initBytes, 0);
+  fullFile.set(seg0Bytes, 10);
+  fullFile.set(seg1Bytes, 22);
+  fullFile.set(seg2Bytes, 36);
+
+  const memDb = new Map();
+  const mockStore = {
+    async getAll() { return Array.from(memDb.values()); },
+    async put(rec) { memDb.set(rec.id, rec); },
+    async delete(id) { memDb.delete(id); }
+  };
+
+  let diskBytes = new Uint8Array(0);
+  let cursor = 0;
+  const mockFileHandle = {
+    name: 'mock.mp4',
+    async requestPermission() { return 'granted'; },
+    async createWritable({ keepExistingData } = {}) {
+      if (!keepExistingData) {
+        diskBytes = new Uint8Array(0);
+        cursor = 0;
+      }
+      return {
+        async truncate(len) {
+          diskBytes = diskBytes.slice(0, len);
+          cursor = Math.min(cursor, len);
+        },
+        async seek(pos) { cursor = pos; },
+        async write(chunk) {
+          const arr = new Uint8Array(chunk);
+          const end = Math.max(diskBytes.length, cursor + arr.length);
+          const next = new Uint8Array(end);
+          next.set(diskBytes, 0);
+          next.set(arr, cursor);
+          diskBytes = next;
+          cursor += arr.length;
+        },
+        async close() {}
+      };
+    }
+  };
+
+  let stale416Triggered = false;
+  let sawNoStoreOnM3u8 = false;
+  let sawNoStoreOnSeg = false;
+  let manifestGets = 0;
+  const segDownloadCounts = {};
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith('FRAG_1.m3u8')) {
+      if (init.cache === 'no-store') sawNoStoreOnM3u8 = true;
+      return {
+        ok: true,
+        status: 200,
+        text: async () => `#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,NAME="original"\nFRAG_1_orig.m3u8`
+      };
+    }
+    if (u.endsWith('FRAG_1_orig.m3u8')) {
+      if (init.cache === 'no-store') sawNoStoreOnM3u8 = true;
+      manifestGets += 1;
+      const lines = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:6',
+        '#EXT-X-MAP:URI="FRAG_1_orig.mp4?o=0&n=10",BYTERANGE="10@0"',
+        '#EXTINF:4.0,',
+        '#EXT-X-BYTERANGE:12@10',
+        'FRAG_1_orig.mp4?o=10&n=12',
+        '#EXTINF:4.0,',
+        '#EXT-X-BYTERANGE:14@22',
+        'FRAG_1_orig.mp4?o=22&n=14'
+      ];
+      if (manifestGets >= 2) {
+        lines.push('#EXTINF:4.0,', '#EXT-X-BYTERANGE:15@36', 'FRAG_1_orig.mp4?o=36&n=15', '#EXT-X-ENDLIST');
+      }
+      return { ok: true, status: 200, text: async () => lines.join('\n') };
+    }
+    if (u.includes('FRAG_1_orig.mp4')) {
+      if (init.cache === 'no-store') sawNoStoreOnSeg = true;
+      const range = init.headers?.Range || '';
+      const rm = range.match(/bytes=(\d+)-(\d+)/);
+      const start = parseInt(rm[1], 10);
+      const end = parseInt(rm[2], 10);
+      // Simulate stale CDN HTTP 416 on seg1 until cache-buster `_=` is appended
+      if (start === 22 && !u.includes('_=')) {
+        stale416Triggered = true;
+        return { ok: false, status: 416, arrayBuffer: async () => new ArrayBuffer(0) };
+      }
+      segDownloadCounts[start] = (segDownloadCounts[start] || 0) + 1;
+      const slice = fullFile.slice(start, end + 1);
+      return {
+        ok: false,
+        status: 206,
+        headers: { get: (k) => (k.toLowerCase() === 'content-length' ? String(slice.length) : null) },
+        arrayBuffer: async () => slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength)
+      };
+    }
+    throw new Error('Unexpected mockFetch url: ' + u);
+  };
+
+  let catchCalls = 0;
+  let pwdCheckCount = 0;
+  const manager = new dlMod.SoopArchiveDownloadManager({
+    workers: 4,
+    pollIntervalMs: 120,
+    reconnectBackoffMaxMs: 200,
+    fetchImpl: mockFetch,
+    store: mockStore,
+    fetchBroadcastStatus: async (_bj, _bno, pwd) => {
+      pwdCheckCount += 1;
+      assert.strictEqual(pwd, 'room_secret_123', 'Password room must forward in-memory password on live status check');
+      return { isLive: false, requiresPassword: true, broadNo: '299563851' };
+    },
+    fetchCatchReplay: async () => {
+      catchCalls += 1;
+      return {
+        success: true,
+        bjId: 'gosegu2',
+        broadNo: '299563851',
+        manifestUrl: 'https://cdn.sooplive.com/fvod/FRAG_1.m3u8',
+        replayUrl: 'https://cdn.sooplive.com/fvod/temp.m3u8',
+        totalDuration: 12,
+        endStatus: catchCalls >= 2 ? 'broad_end' : null
+      };
+    }
+  });
+
+  const task = await manager.startTask({
+    bjId: 'gosegu2',
+    broadNo: '299563851',
+    streamer: '고세구!',
+    title: 'test',
+    roomPassword: 'room_secret_123',
+    fileHandle: mockFileHandle,
+    initialCatch: {
+      bjId: 'gosegu2',
+      broadNo: '299563851',
+      manifestUrl: 'https://cdn.sooplive.com/fvod/FRAG_1.m3u8',
+      replayUrl: 'https://cdn.sooplive.com/fvod/temp.m3u8',
+      totalDuration: 8,
+      fileStart: '2026-12-25 20:00:00',
+      endStatus: null
+    }
+  });
+  await task._loopPromise;
+  assert.strictEqual(sawNoStoreOnM3u8, true, 'M3U8 fetch must pass cache: no-store');
+  assert.strictEqual(sawNoStoreOnSeg, true, 'Segment fetch must pass cache: no-store');
+  assert.strictEqual(stale416Triggered, true, 'Must retry HTTP 416 with cache-buster');
+  assert.strictEqual(task.status, 'completed', 'Task must complete cleanly on end_status');
+  assert.deepStrictEqual(diskBytes, fullFile, 'Concatenated fMP4 bytes must match exact ordered stream');
+  assert.strictEqual(segDownloadCounts[0], 1, 'Init map must be downloaded once');
+  assert.strictEqual(segDownloadCounts[10], 1, 'seg0 must be downloaded once');
+  assert.strictEqual(segDownloadCounts[22], 1, 'seg1 must succeed via cache-buster');
+  assert.strictEqual(segDownloadCounts[36], 1, 'seg2 must be captured during tailing');
+  // Verify roomPassword is NEVER persisted into IndexedDB store
+  const persistedRec = memDb.get('gosegu2_299563851');
+  assert.strictEqual(persistedRec._roomPassword, undefined, 'roomPassword must not be persisted to IndexedDB');
+  assert.strictEqual(persistedRec.roomPassword, undefined, 'roomPassword must not be persisted to IndexedDB');
+
+  // c2. Verify multi-part rollover writes new initMap cleanly & per-batch abort cancels sibling stuck fetches
+  const init2Bytes = new Uint8Array(Buffer.from('INIT2_NEW!'));
+  const part2SegBytes = new Uint8Array(Buffer.from('PART2_DATA'));
+  let rolloverDisk = new Uint8Array(0);
+  const rolloverHandle = {
+    name: 'rollover.mp4',
+    async createWritable() {
+      rolloverDisk = new Uint8Array(0);
+      return {
+        async write(chunk) {
+          const arr = new Uint8Array(chunk);
+          const next = new Uint8Array(rolloverDisk.length + arr.length);
+          next.set(rolloverDisk, 0);
+          next.set(arr, rolloverDisk.length);
+          rolloverDisk = next;
+        },
+        async close() {}
+      };
+    }
+  };
+  let siblingAborted = false;
+  let segFailOnce = true;
+  const rolloverFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith('roll.m3u8')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => [
+          '#EXTM3U',
+          '#EXT-X-VERSION:6',
+          '#EXT-X-MAP:URI="p1.mp4?o=0&n=10",BYTERANGE="10@0"',
+          '#EXTINF:4.0,',
+          '#EXT-X-BYTERANGE:12@10',
+          'p1.mp4?o=10&n=12',
+          '#EXT-X-DISCONTINUITY',
+          '#EXT-X-MAP:URI="p2.mp4?o=0&n=10",BYTERANGE="10@0"',
+          '#EXTINF:4.0,',
+          '#EXT-X-BYTERANGE:10@10',
+          'p2.mp4?o=10&n=10',
+          '#EXT-X-ENDLIST'
+        ].join('\n')
+      };
+    }
+    if (u.includes('p1.mp4')) {
+      const rm = (init.headers?.Range || '').match(/bytes=(\d+)-(\d+)/);
+      const start = parseInt(rm[1], 10);
+      if (start === 10 && segFailOnce) {
+        segFailOnce = false;
+        return { ok: false, status: 403, arrayBuffer: async () => new ArrayBuffer(0) };
+      }
+      const slice = start === 0 ? initBytes : seg0Bytes;
+      return { ok: false, status: 206, arrayBuffer: async () => slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength) };
+    }
+    if (u.includes('p2.mp4')) {
+      const rm = (init.headers?.Range || '').match(/bytes=(\d+)-(\d+)/);
+      const start = parseInt(rm[1], 10);
+      if (start === 10 && !siblingAborted && init.signal) {
+        // Hold open until sibling 403 triggers per-batch abort!
+        return await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            resolve({ ok: false, status: 206, arrayBuffer: async () => part2SegBytes.buffer.slice(0) });
+          }, 5000);
+          init.signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            siblingAborted = true;
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          }, { once: true });
+        });
+      }
+      const slice = start === 0 ? init2Bytes : part2SegBytes;
+      return { ok: false, status: 206, arrayBuffer: async () => slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength) };
+    }
+    throw new Error('Unexpected rolloverFetch url: ' + u);
+  };
+  const rolloverMgr = new dlMod.SoopArchiveDownloadManager({
+    workers: 4,
+    pollIntervalMs: 80,
+    reconnectBackoffMaxMs: 100,
+    fetchImpl: rolloverFetch,
+    store: { async getAll() { return []; }, async put() {}, async delete() {} },
+    fetchCatchReplay: async () => ({
+      success: true,
+      bjId: 'gosegu2',
+      broadNo: '999',
+      manifestUrl: 'https://cdn.sooplive.com/fvod/roll.m3u8',
+      replayUrl: 'https://cdn.sooplive.com/fvod/roll.m3u8',
+      endStatus: 'broad_end'
+    })
+  });
+  const rollTask = await rolloverMgr.startTask({
+    bjId: 'gosegu2',
+    broadNo: '999',
+    streamer: '고세구!',
+    title: 'rollover',
+    fileHandle: rolloverHandle,
+    initialCatch: {
+      bjId: 'gosegu2',
+      broadNo: '999',
+      manifestUrl: 'https://cdn.sooplive.com/fvod/roll.m3u8',
+      replayUrl: 'https://cdn.sooplive.com/fvod/roll.m3u8',
+      endStatus: 'broad_end'
+    }
+  });
+  await rollTask._loopPromise;
+  assert.strictEqual(siblingAborted, true, 'Per-batch AbortController must immediately abort sibling in-flight fetches on error');
+  assert.strictEqual(
+    Buffer.from(rolloverDisk).toString('utf8'),
+    'INIT012345SEG0_AAAAAAAINIT2_NEW!PART2_DATA',
+    'Multi-part discontinuity rollover must write the new initMap bytes before part2 segments'
+  );
+
+  // d. Verify resume truncates trailing garbage past committed bytesWritten
+  const resumeBytes = fullFile.slice(0, 22); // init + seg0
+  diskBytes = new Uint8Array([...resumeBytes, 0xDE, 0xAD, 0xBE, 0xEF]);
+  memDb.set('gosegu2_299563851', {
+    id: 'gosegu2_299563851',
+    bjId: 'gosegu2',
+    broadNo: '299563851',
+    streamer: '고세구!',
+    title: 'resume',
+    filename: 'mock.mp4',
+    status: 'catching',
+    bytesWritten: 22,
+    segmentCount: 1,
+    duration: 4,
+    initWritten: true,
+    initMapKey: '/fvod/FRAG_1_orig.mp4|10@0',
+    downloadedKeys: ['/fvod/FRAG_1_orig.mp4|12@10'],
+    manifestUrl: 'https://cdn.sooplive.com/fvod/FRAG_1.m3u8',
+    replayUrl: 'https://cdn.sooplive.com/fvod/temp.m3u8',
+    activeMediaUrl: 'https://cdn.sooplive.com/fvod/FRAG_1_orig.m3u8',
+    endStatus: 'broad_end',
+    fileHandle: mockFileHandle
+  });
+  const resumeMgr = new dlMod.SoopArchiveDownloadManager({
+    workers: 2,
+    pollIntervalMs: 120,
+    fetchImpl: mockFetch,
+    store: mockStore,
+    fetchCatchReplay: async () => ({
+      success: true,
+      bjId: 'gosegu2',
+      broadNo: '299563851',
+      manifestUrl: 'https://cdn.sooplive.com/fvod/FRAG_1.m3u8',
+      replayUrl: 'https://cdn.sooplive.com/fvod/temp.m3u8',
+      endStatus: 'broad_end'
+    })
+  });
+  await resumeMgr.loadPersistedTasks();
+  assert.strictEqual(resumeMgr.getTasks()[0].status, 'paused', 'Interrupted tasks must restore as paused');
+  await resumeMgr.resumeTask('gosegu2_299563851');
+  await resumeMgr.tasks.get('gosegu2_299563851')._loopPromise;
+  assert.deepStrictEqual(diskBytes, fullFile, 'Resume must truncate trailing garbage and finish cleanly');
+
+  // e. Static verification of UI integration & video right-click menu
+  const dlHtml = fs.readFileSync('player/player.html', 'utf8');
+  const dlJs = fs.readFileSync('player/player.js', 'utf8');
+  const dlCss = fs.readFileSync('player/player.css', 'utf8');
+  const resolverJs = fs.readFileSync('core/stream-resolver.js', 'utf8');
+  assert(resolverJs.includes('fileStart: data.file_start') && resolverJs.includes('endStatus: data.end_status'), 'getSoopCatchReplay must return fileStart and endStatus');
+  assert(
+    dlHtml.includes('id="btn-open-downloads"') &&
+      dlHtml.includes('id="download-panel"') &&
+      dlHtml.includes('id="dl-quick-input"') &&
+      dlHtml.includes('id="btn-dl-quick-start"') &&
+      dlHtml.includes('暂无任务'),
+    'player.html must contain the download button and task panel'
+  );
+  assert(
+    dlJs.includes('showVideoContextMenu(') &&
+      dlJs.includes('copyScreenshotToClipboard(') &&
+      dlJs.includes('截图并复制') &&
+      dlJs.includes('保存截图') &&
+      dlJs.includes('从头下载') &&
+      dlJs.includes('统计信息') &&
+      dlJs.includes('隐藏统计信息') &&
+      dlJs.includes('已复制截图') &&
+      dlJs.includes('btn-archive-dl-') &&
+      dlJs.includes('SoopArchiveDownloadManager') &&
+      dlJs.includes('showSaveFilePicker') &&
+      dlJs.includes('card-context-menu video-context-menu') &&
+      dlJs.includes('document.fullscreenElement || document.body') &&
+      dlJs.includes("new ClipboardItem({ 'image/png': blobPromise })") &&
+      dlJs.includes('dataset.taskId') &&
+      dlJs.includes('dataset.actionMode') &&
+      dlJs.includes('isSoopArchiveSupported(') &&
+      dlJs.includes('.slot-guide-comic'),
+    'player.js must wire video context menu (fullscreen, guide-card guard), sync ClipboardItem promise, in-place task DOM patching, and SOOP archive downloader'
+  );
+  assert(
+    dlCss.includes('.download-panel') &&
+      dlCss.includes('.download-badge') &&
+      dlCss.includes('#video-context-menu') &&
+      dlCss.includes('.ctrl-archive-dl-tag') &&
+      dlCss.includes('body.mode-standalone .download-panel'),
+    'player.css must style download panel, narrow-slot button collapse, standalone mode, and video context menu'
+  );
+  console.log('  Pass: SOOP archive downloader (full manifest, 416 retry, resume, tailing) and video right-click menu verified.');
+
+  console.log('[Test 30] SOOP VOD / Clip / Catch Playback, Timestamps, Original VOD Jump & Lossless Range Clip');
+  const vodUtils = await import('../player/soop-vod-utils.js');
+  const os = await import('os');
+  const path = await import('path');
+  const { spawnSync } = await import('child_process');
+
+  // a. URL parsing for SOOP VOD, Clip, Catch, CatchStory & ?change_second
+  const pVod = StreamResolver.parseInput('https://vod.sooplive.com/player/216190903?change_second=125');
+  assert.strictEqual(pVod?.platform, 'soop');
+  assert.strictEqual(pVod?.isVod, true);
+  assert.strictEqual(pVod?.titleNo, '216190903');
+  assert.strictEqual(pVod?.vodKind, 'vod');
+  assert.strictEqual(pVod?.seekSeconds, 125);
+
+  const pCatch = StreamResolver.parseInput('https://vod.sooplive.co.kr/player/216190904/catch');
+  assert.strictEqual(pCatch?.isVod, true);
+  assert.strictEqual(pCatch?.vodKind, 'catch');
+  assert.strictEqual(pCatch?.titleNo, '216190904');
+
+  const pStory = StreamResolver.parseInput('https://vod.sooplive.com/player/998877/catchstory');
+  assert.strictEqual(pStory?.isVod, true);
+  assert.strictEqual(pStory?.vodKind, 'catchstory');
+
+  // b. Exact multi-part original VOD jump calculation (real-world clip 216091453 -> VOD 216127535)
+  const origParts = [
+    { index: 0, durationSec: 18000, fileStart: '2026-12-23 20:10:32', cumulativeStartSec: 0 },
+    { index: 1, durationSec: 18000, fileStart: '2026-12-24 01:10:32', cumulativeStartSec: 18000 },
+    { index: 2, durationSec: 7200, fileStart: '2026-12-24 06:10:32', cumulativeStartSec: 36000 }
+  ];
+  const jumpP1 = vodUtils.computeOriginalVodJump({ vodSeekTime: 0, clipFileStart: '2026-12-23 22:27:34' }, origParts);
+  assert.strictEqual(jumpP1.partIndex, 0);
+  assert.strictEqual(jumpP1.seekSeconds, 8222);
+  assert.strictEqual(jumpP1.globalSeconds, 8222);
+  assert.strictEqual(vodUtils.formatVodTime(jumpP1.globalSeconds), '02:17:02');
+
+  const jumpP2 = vodUtils.computeOriginalVodJump({ vodSeekTime: 0, clipFileStart: '2026-12-24 01:40:32' }, origParts);
+  assert.strictEqual(jumpP2.partIndex, 1);
+  assert.strictEqual(jumpP2.seekSeconds, 1800);
+  assert.strictEqual(jumpP2.globalSeconds, 19800);
+
+  const jumpExplicit = vodUtils.computeOriginalVodJump({ vodSeekTime: 18500, clipFileStart: '' }, origParts);
+  assert.strictEqual(jumpExplicit.partIndex, 1);
+  assert.strictEqual(jumpExplicit.seekSeconds, 500);
+
+  // c. Comment & reply timestamp extraction (Korean pinned timeline + ㄴ sub-items + date exclusion)
+  const sampleComments = [
+    {
+      author: '일반유저',
+      comment: '2026-12-23 21:00 방송 너무 재밌었어요',
+      isBestTop: false,
+      likeCount: 2,
+      replies: []
+    },
+    {
+      author: '타임라인봇',
+      isBestTop: true,
+      likeCount: 99,
+      comment: '[ 오프닝 & 잡담 ]\n00:00:00 방송 시작\nㄴ00:05:03 첫 노래 시작\n05:10:00 2부 게임 시작',
+      replies: [
+        { author: '타임라인봇', comment: '06:00:15 마지막 인사', likeCount: 12 }
+      ]
+    }
+  ];
+  const tsList = vodUtils.extractTimestampsFromComments(sampleComments, origParts, 43200);
+  assert.strictEqual(tsList.length, 4, 'Must extract 4 timestamps across comment + reply and ignore date-time line');
+  assert.strictEqual(tsList[0].seconds, 0);
+  assert.strictEqual(tsList[1].seconds, 303);
+  assert.strictEqual(tsList[1].label, '첫 노래 시작');
+  assert.strictEqual(tsList[2].partIndex, 1);
+  assert.strictEqual(tsList[2].localSeconds, 600);
+  assert.strictEqual(tsList[3].seconds, 21615);
+  assert.strictEqual(tsList[3].partIndex, 1);
+
+  // d. Pure-JS lossless fMP4 range-clipping E2E via startVodClipTask + ffprobe verification
+  const ffmpegCheck = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' });
+  if (ffmpegCheck.status === 0) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krstream-vod-clip-'));
+    try {
+      const gen = spawnSync('ffmpeg', [
+        '-y', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'testsrc=duration=6:size=320x180:rate=30',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=6',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '30', '-keyint_min', '30', '-sc_threshold', '0',
+        '-c:a', 'aac', '-b:a', '64k',
+        '-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod',
+        '-hls_segment_type', 'fmp4',
+        '-hls_fmp4_init_filename', 'init.mp4',
+        '-hls_segment_filename', 'seg_%03d.m4s',
+        'playlist.m3u8'
+      ], { cwd: tmpDir, encoding: 'utf8' });
+      assert.strictEqual(gen.status, 0, 'ffmpeg fMP4 fixture generation failed: ' + gen.stderr);
+
+      const outPath = path.join(tmpDir, 'clipped.mp4');
+      let clippedDisk = new Uint8Array(0);
+      const clipHandle = {
+        name: 'clipped.mp4',
+        async createWritable() {
+          clippedDisk = new Uint8Array(0);
+          return {
+            async write(chunk) {
+              const arr = new Uint8Array(chunk);
+              const next = new Uint8Array(clippedDisk.length + arr.length);
+              next.set(clippedDisk, 0);
+              next.set(arr, clippedDisk.length);
+              clippedDisk = next;
+            },
+            async close() {
+              fs.writeFileSync(outPath, clippedDisk);
+            }
+          };
+        }
+      };
+
+      const localFetch = async (url) => {
+        const name = new URL(url).pathname.split('/').pop();
+        const filePath = path.join(tmpDir, name);
+        const buf = fs.readFileSync(filePath);
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === 'content-length' ? String(buf.length) : null) },
+          text: async () => buf.toString('utf8'),
+          arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+        };
+      };
+
+      const clipMgr = new dlMod.SoopArchiveDownloadManager({
+        workers: 2,
+        fetchImpl: localFetch,
+        store: { async getAll() { return []; }, async put() {}, async delete() {} }
+      });
+      const clipTask = await clipMgr.startVodClipTask({
+        titleNo: '216190903',
+        bjId: 'gosegu2',
+        streamer: '고세구!',
+        title: 'fixture',
+        manifestUrl: 'https://vod.local/playlist.m3u8',
+        startSec: 2,
+        endSec: 6,
+        fileHandle: clipHandle
+      });
+      await clipTask._loopPromise;
+      assert.strictEqual(clipTask.status, 'completed', 'VOD clip task must complete cleanly');
+      assert.strictEqual(clipTask.segmentCount, 2, 'Range [2s, 6s] over 2s segments must select exactly 2 segments');
+
+      const probe = spawnSync('ffprobe', [
+        '-v', 'error', '-show_format', '-show_streams', '-of', 'json', outPath
+      ], { encoding: 'utf8' });
+      assert.strictEqual(probe.status, 0, 'ffprobe must read clipped MP4 cleanly: ' + probe.stderr);
+      const meta = JSON.parse(probe.stdout);
+      const startTime = parseFloat(meta.format?.start_time || '999');
+      const duration = parseFloat(meta.format?.duration || '0');
+      assert(Math.abs(startTime) < 0.15, `Rebased clip start_time must be ~0, got ${startTime}`);
+      assert(duration >= 3.5 && duration <= 4.5, `Patched clip duration must be ~4.0s, got ${duration}`);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  // e. Static plumbing checks across DNR, background IPC, resolver, and UI
+  const accMgrSrc = fs.readFileSync('core/account-manager.js', 'utf8');
+  const bgSrc = fs.readFileSync('background.js', 'utf8');
+  const vodHtml = fs.readFileSync('player/player.html', 'utf8');
+  const vodJs = fs.readFileSync('player/player.js', 'utf8');
+  const vodCss = fs.readFileSync('player/player.css', 'utf8');
+  assert(accMgrSrc.includes('id: 10016') && accMgrSrc.includes('station/video|catchstory'), 'AccountManager must register DNR rule 10016 for SOOP VOD/CatchStory APIs');
+  assert(bgSrc.includes("case 'GET_SOOP_VOD_COMMENTS':") && bgSrc.includes("case 'GET_SOOP_CHANNEL_VODS':"), 'background.js must handle SOOP VOD comments & channel VODs IPC');
+  assert(
+    vodHtml.includes('id="modal-vod-browser"') &&
+      vodHtml.includes('id="vod-timeline-panel"') &&
+      vodHtml.includes('data-vod-tab="review"') &&
+      vodHtml.includes('data-vod-tab="clip"') &&
+      vodHtml.includes('data-vod-tab="catch"') &&
+      vodHtml.includes('data-tl-tab="timestamps"') &&
+      vodHtml.includes('data-tl-tab="comments"'),
+    'player.html must include VOD browser modal and timeline panel'
+  );
+  assert(
+    vodJs.includes('enterVodPlayback(') &&
+      vodJs.includes('applyVodModeUI(') &&
+      vodJs.includes('startVodRangeClipDownload(') &&
+      vodJs.includes('jumpToOriginalVod(') &&
+      vodJs.includes('initVodBrowserModal(') &&
+      vodJs.includes('initVodTimelinePanel(') &&
+      vodJs.includes('data-action="vod-browser"') &&
+      vodJs.includes('(res.data?.isLive || res.data?.isVod)') &&
+      vodJs.includes('!data.isVod'),
+    'player.js must wire VOD playback, clip bar, original jump, VOD browser, timeline panel, and custom play VOD support'
+  );
+  assert(
+    vodCss.includes('.vod-bar') &&
+      vodCss.includes('.vod-clip-bar') &&
+      vodCss.includes('.vod-browser-modal-box') &&
+      vodCss.includes('.vod-timeline-panel') &&
+      vodCss.includes('.ctrl-vod-tl-tag') &&
+      vodCss.includes('.ctrl-vod-clip-tag'),
+    'player.css must style VOD playback bar, clip bar, VOD browser modal, and timeline panel'
+  );
+  console.log('  Pass: SOOP VOD/Clip/Catch parsing, timestamp extraction, original jump, ffprobe-verified range clipping & UI wiring verified.');
+
+  console.log('[Test 31] Multi-Stream Audio Sync (GCC-PHAT Delay, Live/VOD Sync Plan, Unique-Mic Gate & UI Wiring)');
+  const syncDsp = await import('../player/multi-sync-dsp.js');
+
+  // Deterministic PRNG for reproducible synthetic broadcast + unique-mic audio tests
+  let seed = 1337;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return (seed / 0xffffffff) * 2 - 1;
+  };
+
+  // Generate 10s @ 8 kHz broadband speech-like broadcast signal (band-shaped noise + harmonic speech bursts)
+  const sr = 8000;
+  const totalSec = 10;
+  const totalN = sr * totalSec;
+  const baseBroadcast = new Float32Array(totalN + sr * 6);
+  let lp = 0;
+  for (let i = 0; i < baseBroadcast.length; i += 1) {
+    const t = i / sr;
+    const envelope = 0.4 + 0.6 * Math.abs(Math.sin(2 * Math.PI * 1.7 * t));
+    const harmonic = 0.25 * Math.sin(2 * Math.PI * 310 * t) + 0.18 * Math.sin(2 * Math.PI * 740 * t) + 0.12 * Math.sin(2 * Math.PI * 1420 * t);
+    const white = rand();
+    lp = 0.65 * lp + 0.35 * white;
+    baseBroadcast[i] = (0.55 * lp + harmonic) * envelope * 0.35;
+  }
+
+  // Reference starts at offset 3s inside baseBroadcast
+  const refOffsetIdx = sr * 3;
+  const refSignal = baseBroadcast.subarray(refOffsetIdx, refOffsetIdx + totalN);
+
+  // Follower A is AHEAD of ref by +1.85s (plays earlier / lower latency), louder (1.4x), with uncorrelated streamer voice mixed on top!
+  const aheadSamples = Math.round(1.85 * sr);
+  const followerAhead = new Float32Array(totalN);
+  for (let i = 0; i < totalN; i += 1) {
+    const t = i / sr;
+    // Uncorrelated streamer mic talking over seconds 2..7
+    const micActive = (t >= 2.0 && t <= 7.0) ? 1 : 0;
+    const mic = micActive * (0.22 * Math.sin(2 * Math.PI * 460 * t) + 0.16 * Math.sin(2 * Math.PI * 1180 * t) + 0.1 * rand());
+    followerAhead[i] = 1.4 * baseBroadcast[refOffsetIdx + aheadSamples + i] + mic;
+  }
+  const estAhead = syncDsp.estimateDelayGccPhat(refSignal, followerAhead, sr, { maxLagSec: 5 });
+  assert.strictEqual(estAhead.locked, true, `GCC-PHAT must lock on +1.85s ahead watchalong stream with mic overlay (psr=${estAhead.psr.toFixed(2)})`);
+  assert(Math.abs(estAhead.offsetSec - 1.85) < 0.01, `Expected offset ~+1.85s, got ${estAhead.offsetSec.toFixed(4)}s`);
+
+  // Follower B is BEHIND ref by -2.30s (slower / higher latency) and quieter (0.5x)
+  const behindSamples = Math.round(2.3 * sr);
+  const followerBehind = new Float32Array(totalN);
+  for (let i = 0; i < totalN; i += 1) {
+    followerBehind[i] = 0.5 * baseBroadcast[refOffsetIdx - behindSamples + i];
+  }
+  const estBehind = syncDsp.estimateDelayGccPhat(refSignal, followerBehind, sr, { maxLagSec: 5 });
+  assert.strictEqual(estBehind.locked, true, `GCC-PHAT must lock on -2.30s behind stream (psr=${estBehind.psr.toFixed(2)})`);
+  assert(Math.abs(estBehind.offsetSec - (-2.3)) < 0.01, `Expected offset ~-2.30s, got ${estBehind.offsetSec.toFixed(4)}s`);
+
+  // Unrelated stream must NOT lock
+  const unrelated = new Float32Array(totalN);
+  for (let i = 0; i < totalN; i += 1) unrelated[i] = 0.3 * rand();
+  const estUnrelated = syncDsp.estimateDelayGccPhat(refSignal, unrelated, sr, { maxLagSec: 5 });
+  assert.strictEqual(estUnrelated.locked, false, `Unrelated noise stream must not lock (psr=${estUnrelated.psr.toFixed(2)})`);
+
+  // Sync plan: LIVE must anchor on slowest (-2.30s) so all delays >= 0; VOD allows bidirectional seek around Master
+  const livePlan = syncDsp.computeSyncPlan([
+    { slotId: 1, offsetSec: 0, locked: true },
+    { slotId: 2, offsetSec: 1.85, locked: true },
+    { slotId: 3, offsetSec: -2.3, locked: true }
+  ], { isVodGroup: false });
+  const lpById = new Map(livePlan.map((p) => [p.slotId, p.delayToApplySec]));
+  assert(Math.abs(lpById.get(1) - 2.3) < 1e-6, 'Master must delay by 2.3s to match slowest slot in live mode');
+  assert(Math.abs(lpById.get(2) - 4.15) < 1e-6, 'Faster follower must delay by 4.15s in live mode');
+  assert(Math.abs(lpById.get(3) - 0) < 1e-6, 'Slowest slot must stay at 0 delay in live mode');
+
+  const vodPlan = syncDsp.computeSyncPlan([
+    { slotId: 1, offsetSec: 0, locked: true },
+    { slotId: 2, offsetSec: 1.85, locked: true },
+    { slotId: 3, offsetSec: -2.3, locked: true }
+  ], { isVodGroup: true });
+  const vpById = new Map(vodPlan.map((p) => [p.slotId, p.delayToApplySec]));
+  assert.strictEqual(vpById.get(1), 0, 'VOD master stays anchored at 0');
+  assert.strictEqual(vpById.get(3), -2.3, 'VOD behind follower seeks forward (-2.3s delay)');
+
+  // Unique-Mic Gate Tracker: stays CLOSED during shared broadcast & sudden 4x broadcast surge, OPENS when follower speaks!
+  const tracker = new syncDsp.UniqueMicGateTracker({ frameMs: 32, sensitivity: 55, holdMs: 420 });
+  const makeFrame = (offset, ampRef, ampMic) => {
+    const rf = new Float32Array(256);
+    const ff = new Float32Array(256);
+    for (let i = 0; i < 256; i += 1) {
+      const idx = offset + i;
+      const t = idx / sr;
+      const bg = baseBroadcast[idx % totalN] * ampRef;
+      const voice = ampMic * (
+        0.5 * Math.sin(2 * Math.PI * 420 * t) +
+        0.4 * Math.sin(2 * Math.PI * 840 * t) +
+        0.3 * Math.sin(2 * Math.PI * 1680 * t) +
+        0.2 * Math.sin(2 * Math.PI * 2520 * t)
+      );
+      rf[i] = bg;
+      ff[i] = bg * 0.8 + voice; // follower desktop is 0.8x reference
+    }
+    return { rf, ff };
+  };
+
+  // Phase 1: 40 frames (~1.3s) background only -> adapts gain & remains closed
+  for (let f = 0; f < 40; f += 1) {
+    const { rf, ff } = makeFrame(f * 256, 1.0, 0);
+    tracker.processFrame(rf, ff);
+  }
+  assert.strictEqual(tracker.isOpen, false, 'Gate must stay closed during shared broadcast only');
+
+  // Phase 2: 15 frames of sudden 3.5x broadcast loudness surge (e.g., crowd cheer) -> must NOT false-trigger!
+  for (let f = 40; f < 55; f += 1) {
+    const { rf, ff } = makeFrame(f * 256, 3.5, 0);
+    tracker.processFrame(rf, ff);
+  }
+  assert.strictEqual(tracker.isOpen, false, 'Gate must NOT false-trigger on shared broadcast volume surge');
+
+  // Phase 3: Follower starts speaking unique voice -> must open within a few frames!
+  let openedDuringSpeech = false;
+  for (let f = 55; f < 75; f += 1) {
+    const { rf, ff } = makeFrame(f * 256, 1.0, 0.35);
+    const res = tracker.processFrame(rf, ff);
+    if (res.isOpen) openedDuringSpeech = true;
+  }
+  assert.strictEqual(openedDuringSpeech, true, 'Gate must open quickly when follower unique mic speaks');
+
+  // Phase 4: Follower stops speaking -> after holdMs (420ms -> ~14 frames) gate must close cleanly!
+  for (let f = 75; f < 105; f += 1) {
+    const { rf, ff } = makeFrame(f * 256, 1.0, 0);
+    tracker.processFrame(rf, ff);
+  }
+  assert.strictEqual(tracker.isOpen, false, 'Gate must smoothly close after hold duration once follower stops speaking');
+
+  // Static verification of UI, shared AudioContext bus, and AudioWorklet plumbing
+  const syncHtml = fs.readFileSync('player/player.html', 'utf8');
+  const syncJs = fs.readFileSync('player/player.js', 'utf8');
+  const syncCss = fs.readFileSync('player/player.css', 'utf8');
+  const syncMgrSrc = fs.readFileSync('player/multi-sync-manager.js', 'utf8');
+  const workletSrc = fs.readFileSync('player/audio-tap-worklet.js', 'utf8');
+  assert(
+    syncHtml.includes('id="btn-open-sync"') &&
+      syncHtml.includes('id="sync-panel"') &&
+      syncHtml.includes('id="btn-sync-align"') &&
+      syncHtml.includes('id="btn-sync-reset"') &&
+      syncHtml.includes('id="sync-phase-lock"') &&
+      syncHtml.includes('id="sync-smart-mic"') &&
+      syncHtml.includes('id="sync-sensitivity"') &&
+      syncHtml.includes('id="sync-quiet-group"') &&
+      syncHtml.includes('需至少打开 2 个窗口'),
+    'player.html must contain the sync top-bar button and multi-sync floating panel'
+  );
+  assert(
+    syncJs.includes('MultiSyncManager') &&
+      syncJs.includes('initMultiSyncManager(') &&
+      syncJs.includes('renderSyncPanel(') &&
+      syncJs.includes('setAudioSyncProtection(') &&
+      syncJs.includes('!this.isAudioSynced') &&
+      syncJs.includes('!this.isAudioSyncControllingRate') &&
+      syncJs.includes('multiSyncManager?.detachSlot(') &&
+      syncJs.includes('multiSyncManager?.onSlotStreamChanged('),
+    'player.js must wire shared AudioContext bus, live-edge snapback protection, MultiSyncManager lifecycle, and rate-control guard'
+  );
+  assert(
+    syncMgrSrc.includes('readFrameDelayed(') &&
+      syncMgrSrc.includes('_silentSink') &&
+      syncMgrSrc.includes('getContiguousBufferedRange(') &&
+      syncMgrSrc.includes('setAudioSyncProtection?.(true)') &&
+      syncMgrSrc.includes('_postVerifyTimer') &&
+      syncMgrSrc.includes('_normalizeAudioDelays(') &&
+      syncMgrSrc.includes('_measurePairOffsetSec(') &&
+      syncMgrSrc.includes('krstream-audio-tap') &&
+      workletSrc.includes('endFrame') &&
+      workletSrc.includes("registerProcessor('krstream-audio-tap'"),
+    'MultiSyncManager must connect AudioWorklet with currentFrame clock stamping, protect delayed live slots from snapback, and run exact DelayNode fine-lock'
+  );
+  assert(
+    syncCss.includes('.sync-panel') &&
+      syncCss.includes('.sync-voice-dot.speaking') &&
+      syncCss.includes('.sync-slot-row'),
+    'player.css must style the multi-sync floating panel'
+  );
+  console.log('  Pass: Multi-stream GCC-PHAT delay estimation, live/VOD sync plan, surge-resistant unique-mic gate, and UI wiring verified.');
+
+  console.log('[Test 32] SOOP VOD Unified Controls, Chat XML Replay, Full Subtitles & SRT, Stat Graph, ClipMap & Multi-POV Sync');
+  // a. Pure-JS SOOP VOD Chat XML parsing (<chat> + <ogq> animated/static + member flags)
+  const sampleChatXml = `<?xml version="1.0" encoding="utf-8"?>
+    <root>
+      <chat><m><![CDATA[ㅋㅋㅋ 진짜 잘한다 &lt;3]]></m><u>fan01</u><n><![CDATA[팬닉]]></n><p>805388320</p><acfw>12</acfw><t>45.5</t></chat>
+      <ogq><m><![CDATA[귀여워]]></m><s>user02</s><sn><![CDATA[일반]]></sn><sf>0|0</sf><gid>1001</gid><sid>22</sid><v>3</v><anm>1</anm><t>12.2</t></ogq>
+      <chat><m><![CDATA[hello]]></m><u>u3</u><n><![CDATA[게스트]]></n><p>0</p><acfw>-1</acfw><t>0</t></chat>
+    </root>`;
+  const parsedChats = vodUtils.parseSoopVodChatXml(sampleChatXml, 18000);
+  assert.strictEqual(parsedChats.length, 2, 'Must parse valid <chat> and <ogq> nodes and skip t=0');
+  assert.strictEqual(parsedChats[0].isOgq, true);
+  assert.strictEqual(parsedChats[0].timeSec, 12.2);
+  assert.strictEqual(parsedChats[0].globalSec, 18012.2);
+  assert(parsedChats[0].ogqImageUrl.includes('/sticker/1001/22_80.webp?ver=3'), 'Animated OGQ sticker must resolve to .webp');
+  assert.strictEqual(parsedChats[1].msg, 'ㅋㅋㅋ 진짜 잘한다 <3', 'XML entities inside CDATA/text must decode cleanly');
+  assert.strictEqual(parsedChats[1].isMember, true, 'Subscriber acfw>=0 must be flagged as member');
+
+  // b. SRT export builder (non-overlapping end timestamps)
+  const srtOut = vodUtils.buildSrtFromSubtitles([
+    { absolutePos: 19, msg: '您好。' },
+    { absolutePos: 20, msg: '杰伊最棒了' },
+    { absolutePos: 70, msg: '谢谢大家' }
+  ]);
+  assert(srtOut.includes('00:00:19,000 --> 00:00:20,000\n您好。'), 'SRT must clamp end time to next subtitle start');
+  assert(srtOut.includes('00:00:20,000 --> 00:00:23,000\n杰伊最棒了'), 'SRT must default to +3s duration when spaced apart');
+  assert(srtOut.includes('00:01:10,000 --> 00:01:13,000\n谢谢大家'), 'SRT must format HH:MM:SS timestamps');
+
+  // c. Wall-clock real time & Multi-POV VOD matching + Clip scheme parsing
+  const vodPartsPov = [
+    { index: 0, durationSec: 18000, fileStart: '2026-12-26 19:00:00', cumulativeStartSec: 0 },
+    { index: 1, durationSec: 10800, fileStart: '2026-12-27 00:00:00', cumulativeStartSec: 18000 }
+  ];
+  const wallMs = vodUtils.computeVodWallClockMs(vodPartsPov, 1, 900); // 2026-12-27 00:15:00 KST
+  assert.strictEqual(vodUtils.formatKstYmd(wallMs), '2026-12-27');
+  const povHit = vodUtils.findVodPositionForEpochMs(vodPartsPov, wallMs);
+  assert.strictEqual(povHit.matched, true);
+  assert.strictEqual(povHit.partIndex, 1);
+  assert.strictEqual(povHit.seekSeconds, 900);
+  assert.strictEqual(povHit.globalSeconds, 18900);
+  const povMiss = vodUtils.findVodPositionForEpochMs(vodPartsPov, wallMs + 20 * 3600 * 1000);
+  assert.strictEqual(povMiss.matched, false, 'Out-of-range epoch must not match');
+
+  const scheme = vodUtils.parseOriginalClipScheme('https://vod.sooplive.com/video?title_no=106079848&type=REVIEW&changeSecond=28660');
+  assert.strictEqual(scheme?.titleNo, '106079848');
+  assert.strictEqual(scheme?.changeSecond, 28660);
+
+  // c2. fetchSoopChannelVods routes review -> chapi and clip/catch -> sch.sooplive.com v5.0
+  const origFetch32 = globalThis.fetch;
+  try {
+    const requestedUrls = [];
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      requestedUrls.push(s);
+      if (s.includes('sch.sooplive.com/api.php') && s.includes('szFileType=CLIP')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            RESULT: 1,
+            HAS_MORE_LIST: false,
+            DATA: [{
+              title_no: '216428385',
+              original_bj: 'gosegu2',
+              original_user_nick: '고세구!',
+              title: 'Sample Clip',
+              vod_duration: '184063',
+              reg_date: '2026-12-26 20:10:00',
+              thumbnail_path: 'http://videoimg.sooplive.co.kr/clip.jpg'
+            }]
+          })
+        };
+      }
+      if (s.includes('sch.sooplive.com/api.php') && s.includes('szFileType=CATCH')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            RESULT: 1,
+            HAS_MORE_LIST: true,
+            DATA: [{
+              title_no: '216423475',
+              original_bj: 'gosegu2',
+              original_user_nick: '고세구!',
+              title: 'Sample Catch',
+              duration: '0:32',
+              reg_date: '2026-12-26 21:40:00',
+              thumbnail_path: '//videoimg.sooplive.co.kr/catch.jpg'
+            }]
+          })
+        };
+      }
+      if (s.includes('chapi.sooplive.com/api/gosegu2/vods/review')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [{
+              title_no: '216425309',
+              user_id: 'gosegu2',
+              user_nick: '고세구!',
+              title_name: 'Sample Review',
+              reg_date: '2026-12-26 12:45:00',
+              ucc: { file_type: 'REVIEW', total_file_duration: 35276150, thumb: '//videoimg.sooplive.co.kr/rev.jpg' }
+            }],
+            meta: { current_page: 1, last_page: 2 }
+          })
+        };
+      }
+      return { ok: false, status: 404, json: async () => null };
+    };
+
+    const revRes = await StreamResolver.fetchSoopChannelVods('gosegu2', { tab: 'review', page: 1 });
+    assert.strictEqual(revRes.items[0].fileType, 'REVIEW');
+    assert.strictEqual(revRes.items[0].durationSec, 35276);
+    assert.strictEqual(revRes.hasMore, true);
+
+    const clipRes = await StreamResolver.fetchSoopChannelVods('gosegu2', { tab: 'clip', page: 1 });
+    assert.strictEqual(clipRes.items[0].fileType, 'CLIP');
+    assert.strictEqual(clipRes.items[0].durationSec, 184);
+    assert(clipRes.items[0].thumbnail.startsWith('https://'), 'HTTP clip thumbnails must upgrade to HTTPS');
+
+    const catchRes = await StreamResolver.fetchSoopChannelVods('gosegu2', { tab: 'catch', page: 1 });
+    assert.strictEqual(catchRes.items[0].fileType, 'CATCH');
+    assert.strictEqual(catchRes.items[0].durationSec, 32);
+    assert(catchRes.items[0].url.endsWith('/catch'), 'Catch URL must carry /catch suffix');
+    assert.strictEqual(catchRes.hasMore, true);
+    assert(requestedUrls.some((u) => u.includes('szFileType=CLIP')) && requestedUrls.some((u) => u.includes('szFileType=CATCH')), 'Clip and Catch tabs must query sch.sooplive.com v5.0');
+  } finally {
+    globalThis.fetch = origFetch32;
+  }
+
+  // d. Static plumbing verification across DNR 10017, background IPC, unified controls, SubtitleEngine VOD hooks & 5-tab panel
+  const accSrc32 = fs.readFileSync('core/account-manager.js', 'utf8');
+  const bgSrc32 = fs.readFileSync('background.js', 'utf8');
+  const subEngSrc32 = fs.readFileSync('player/subtitle-engine.js', 'utf8');
+  const html32 = fs.readFileSync('player/player.html', 'utf8');
+  const js32 = fs.readFileSync('player/player.js', 'utf8');
+  const css32 = fs.readFileSync('player/player.css', 'utf8');
+  const vodCtrlSrc32 = fs.readFileSync('player/vod-playback-controller.js', 'utf8');
+
+  assert(accSrc32.includes('id: 10017') && accSrc32.includes('vod_star2_stats'), 'AccountManager must register DNR rule 10017 for VOD stat graph & subtitle API');
+  assert(
+    bgSrc32.includes('StreamResolver.fetchSoopChannelVods(payload.bjId, payload.options || payload)') &&
+      bgSrc32.includes('StreamResolver.fetchSoopVodComments(payload.bjId, payload.titleNo, payload.options || payload)') &&
+      bgSrc32.includes("case 'GET_SOOP_VOD_SUBS_CHUNK':") &&
+      bgSrc32.includes("case 'GET_SOOP_VOD_CHAT_CHUNK':") &&
+      bgSrc32.includes("case 'GET_SOOP_VOD_STATS':") &&
+      bgSrc32.includes("case 'GET_SOOP_VOD_CLIP_MAP':") &&
+      bgSrc32.includes("case 'FIND_SOOP_VOD_BY_TIME':"),
+    'background.js must forward flat or nested VOD options and handle all 5 SOOP VOD subtitle/chat/stat/clipmap/POV IPC actions'
+  );
+  assert(subEngSrc32.includes('streamData?.isVod') && subEngSrc32.includes('vodCtrl?.onSubtitleSettingsChanged()'), 'SubtitleEngine must support VOD overlay playback & live language switching');
+  assert(
+    html32.includes('data-tl-tab="timestamps"') &&
+      html32.includes('data-tl-tab="subtitles"') &&
+      html32.includes('data-tl-tab="clips"') &&
+      html32.includes('data-tl-tab="pov"') &&
+      html32.includes('data-tl-tab="comments"') &&
+      html32.includes('id="vod-panel-toolbar"'),
+    'player.html must provide the 5-tab unified VOD guide panel'
+  );
+  assert(
+    js32.includes('VodPlaybackController') &&
+      js32.includes('class="slot-controls-main"') &&
+      js32.includes('getTotalVodDuration()') &&
+      js32.includes('vod-chapter-splits-') &&
+      js32.includes('vod-seek-tip-') &&
+      js32.includes('btn-vod-stat-') &&
+      js32.includes('vod-wall-time-') &&
+      js32.includes('vod-clip-markers-') &&
+      js32.includes('openStreamerVodAtCurrentTime(') &&
+      js32.includes('onVodPlaybackTick('),
+    'player.js must merge vod-bar inside slot-controls, unify multi-part global chapter timeline, and wire VodPlaybackController & 5-tab guide'
+  );
+  assert(
+    vodCtrlSrc32.includes('GET_SOOP_VOD_CHAT_CHUNK') &&
+      vodCtrlSrc32.includes('GET_CHZZK_VOD_CHAT_CHUNK') &&
+      vodCtrlSrc32.includes('GET_SOOP_VOD_SUBS_CHUNK') &&
+      vodCtrlSrc32.includes('GET_SOOP_VOD_STATS') &&
+      vodCtrlSrc32.includes('GET_VOD_CLIP_MAP') &&
+      vodCtrlSrc32.includes('getTotalVodDuration?.()') &&
+      vodCtrlSrc32.includes('seekToGlobalVodTime?.(globalSec)') &&
+      vodCtrlSrc32.includes('downloadFullSubtitlesSrt('),
+    'VodPlaybackController must map heatmap & clip markers onto the unified global timeline and coordinate SOOP/Chzzk chat/subtitles/SRT'
+  );
+  assert(
+    css32.includes('.slot-controls-main') &&
+      css32.includes('.slot-controls.vod-pinned') &&
+      css32.includes('.vod-stat-wrap') &&
+      css32.includes('.vod-chapter-split') &&
+      css32.includes('.vod-seek-tip') &&
+      css32.includes('.vod-clip-marker') &&
+      css32.includes('.vod-sub-row.active'),
+    'player.css must style the unified VOD dock, full-width aligned heatmap/seekbar, chapter splits, clip markers, and guide panel'
+  );
+  console.log('  Pass: SOOP VOD unified controls, clip/catch tabs, global chapter timeline, aligned heatmap, chat/subtitles & multi-POV sync verified.');
+
+  console.log('[Test 33] Chzzk VOD / Clip Playback, Auth Propagation, Multi-Part Chain, Chat Replay, Comments, Collab Sync & Cue Latency');
+  // a. URL parsing for Chzzk video & clips
+  const parsedChzzkVod = StreamResolver.parseInput('https://chzzk.naver.com/video/16855322?t=125');
+  assert.strictEqual(parsedChzzkVod.platform, 'chzzk');
+  assert.strictEqual(parsedChzzkVod.isVod, true);
+  assert.strictEqual(parsedChzzkVod.videoNo, '16855322');
+  assert.strictEqual(parsedChzzkVod.vodKind, 'vod');
+  assert.strictEqual(parsedChzzkVod.seekSeconds, 125);
+
+  const parsedChzzkClip = StreamResolver.parseInput('https://chzzk.naver.com/clips/1X259LvCin');
+  assert.strictEqual(parsedChzzkClip.platform, 'chzzk');
+  assert.strictEqual(parsedChzzkClip.isVod, true);
+  assert.strictEqual(parsedChzzkClip.clipUID, '1X259LvCin');
+  assert.strictEqual(parsedChzzkClip.vodKind, 'clip');
+
+  // b. Akamai __gda__ token propagation for Chzzk HLS playlists & .ts segments
+  const authBase = 'https://a01-g-naver-vod.akamaized.net/glive/hls/master.m3u8?__gda__=1798402766_abc123';
+  const signedVariant = vodUtils.appendAuthQueryIfMissing('08096ded.m3u8', authBase);
+  assert.strictEqual(signedVariant, 'https://a01-g-naver-vod.akamaized.net/glive/hls/08096ded.m3u8?__gda__=1798402766_abc123');
+  const signedSeg = vodUtils.appendAuthQueryIfMissing('https://a01-g-naver-vod.akamaized.net/glive/hls/08096ded-000000.ts', authBase);
+  assert(signedSeg.endsWith('?__gda__=1798402766_abc123'), 'Same-host .ts segment must inherit __gda__ token');
+  const archiveMod33 = await import('../player/soop-archive-downloader.js');
+  const parsedChzzkM3u8 = archiveMod33.parseM3u8('#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST', authBase);
+  assert(parsedChzzkM3u8.segments[0].uri.includes('__gda__=1798402766_abc123'), 'Archive/Clipper M3U8 parser must propagate __gda__ to TS segments');
+  assert(archiveMod33.buildVodClipFilename({ bjId: 'chzzk', titleNo: '16855322', title: 'test', startSec: 10, endSec: 30, ext: 'ts' }).endsWith('.ts'));
+
+  // c. Chzzk VOD chat parser (emojis, member flag, timestamps)
+  const parsedChzzkChats = vodUtils.parseChzzkVodChats([
+    {
+      messageTypeCode: 1,
+      playerMessageTime: 4890,
+      content: '{:monsMonsKiss:} 쥐하~',
+      profile: JSON.stringify({ nickname: '구독자A', userRoleCode: 'common_user', streamingProperty: { subscription: { accumulativeMonth: 6 } } }),
+      extras: JSON.stringify({ emojis: { monsMonsKiss: 'https://ssl.pstatic.net/emoji.png' } })
+    },
+    {
+      messageTypeCode: 10,
+      playerMessageTime: 5500,
+      content: 'donation ignored'
+    }
+  ], 3600);
+  assert.strictEqual(parsedChzzkChats.length, 1);
+  assert.strictEqual(parsedChzzkChats[0].timeSec, 4.89);
+  assert.strictEqual(parsedChzzkChats[0].globalSec, 3604.89);
+  assert.strictEqual(parsedChzzkChats[0].isMember, true);
+  assert.strictEqual(parsedChzzkChats[0].emojis.monsMonsKiss, 'https://ssl.pstatic.net/emoji.png');
+
+  // d. Mocked fetch tests for resolveChzzkVod (multi-part liveOpenDate chain + official chapters), Clip -> Original VOD, Comments, Channel VODs/Clips & Real-Time Collab Search
+  const origFetch33 = globalThis.fetch;
+  try {
+    let commentSawDeviceId = false;
+    globalThis.fetch = async (url, init) => {
+      const s = String(url);
+      if (s.includes('/service/v2/videos/2002')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 200,
+            content: {
+              videoNo: 2002,
+              videoId: 'VID_2002',
+              inKey: 'KEY_2002',
+              videoTitle: 'Part 2 Stream',
+              videoType: 'REPLAY',
+              liveOpenDate: '2026-12-25 18:00:00',
+              publishDate: '2026-12-26 01:00:00',
+              duration: 7200,
+              videoChatEnabled: true,
+              channel: { channelId: 'aaaa1111bbbb2222cccc3333dddd4444', channelName: '테스터' },
+              nextVideo: { videoNo: 2001, duration: 18000 },
+              prevVideo: null,
+              chapters: [{ startTime: 600000, title: '보스전 시작' }]
+            }
+          })
+        };
+      }
+      if (s.includes('/service/v2/videos/2001')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 200,
+            content: {
+              videoNo: 2001,
+              videoId: 'VID_2001',
+              inKey: 'KEY_2001',
+              videoTitle: 'Part 1 Stream',
+              videoType: 'REPLAY',
+              liveOpenDate: '2026-12-25 18:00:00',
+              publishDate: '2026-12-25 23:00:00',
+              duration: 18000,
+              videoChatEnabled: true,
+              channel: { channelId: 'aaaa1111bbbb2222cccc3333dddd4444', channelName: '테스터' },
+              nextVideo: null,
+              prevVideo: { videoNo: 2002, duration: 7200 },
+              chapters: []
+            }
+          })
+        };
+      }
+      if (s.includes('/neonplayer/vodplay/v2/playback/')) {
+        const accept = init?.headers?.Accept || '';
+        if (accept.includes('xml')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => '<MPD>https://a01-g-naver-vod.akamaized.net/glive/hls/master.m3u8?__gda__=17999_tok</MPD>'
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            period: [{
+              adaptationSet: [{
+                mimeType: 'video/mp2t',
+                representation: [{
+                  width: 1920,
+                  height: 1080,
+                  bandwidth: 8000000,
+                  frameRate: '60',
+                  otherAttributes: { m3u: 'https://a01-g-naver-vod.akamaized.net/glive/hls/1080.m3u8?__gda__=17999_tok' }
+                }]
+              }]
+            }]
+          })
+        };
+      }
+      if (s.includes('/service/v1/play-info/clip/CLIP123')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 200,
+            content: {
+              contentId: 'CLIP123',
+              videoId: 'VID_CLIP',
+              inKey: 'KEY_CLIP',
+              contentTitle: '명장면 클립',
+              ownerChannel: { channelId: 'aaaa1111bbbb2222cccc3333dddd4444', channelName: '테스터' }
+            }
+          })
+        };
+      }
+      if (s.includes('/service/v1/clips/CLIP123/detail')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 200,
+            content: {
+              clipUID: 'CLIP123',
+              clipTitle: '명장면 클립',
+              duration: 24,
+              createdDate: '2026-12-25 23:30:00'
+            }
+          })
+        };
+      }
+      if (s.includes('/service/v1/search/channels')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 200,
+            content: { data: [{ channel: { channelId: 'aaaa1111bbbb2222cccc3333dddd4444', channelName: '테스터' } }] }
+          })
+        };
+      }
+      if (s.includes('/channels/aaaa1111bbbb2222cccc3333dddd4444/videos')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 200,
+            content: {
+              page: 0,
+              totalPages: 2,
+              data: [
+                { videoNo: 2002, videoTitle: 'Part 2 Stream', videoType: 'REPLAY', duration: 7200, publishDate: '2026-12-26 01:00:00', publishDateAt: vodUtils.parseKstDateTime('2026-12-26 01:00:00'), thumbnailImageUrl: 'https://img/p2.jpg' },
+                { videoNo: 2001, videoTitle: 'Part 1 Stream', videoType: 'REPLAY', duration: 18000, publishDate: '2026-12-25 23:00:00', publishDateAt: vodUtils.parseKstDateTime('2026-12-25 23:00:00'), thumbnailImageUrl: 'https://img/p1.jpg' }
+              ]
+            }
+          })
+        };
+      }
+      if (s.includes('/channels/aaaa1111bbbb2222cccc3333dddd4444/clips')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 200,
+            content: {
+              page: { next: { clipUID: 'NEXT_UID' } },
+              data: [{ clipUID: 'CLIP123', clipTitle: '명장면 클립', duration: 24, createdDate: '2026-12-25 23:30:00', thumbnailImageUrl: 'https://img/c1.jpg' }]
+            }
+          })
+        };
+      }
+      if (s.includes('/nng_main/nng_comment_api/v1/type/STREAMING_VIDEO/id/2002/comments')) {
+        if (init?.headers?.deviceId) commentSawDeviceId = true;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 200,
+            content: {
+              bestComments: [],
+              comments: {
+                data: [{
+                  comment: { commentId: 901, content: '01:15:20 레전드 장면', createdDate: '20261226020000', replyCount: 0, deleted: false },
+                  user: { userNickname: '시청자1' }
+                }]
+              }
+            }
+          })
+        };
+      }
+      return { ok: false, status: 404, json: async () => null };
+    };
+
+    // Multi-part VOD resolution merges P1 (18000s) + P2 (7200s) = 25200s and keeps official chapter offset on P2
+    const mpVod = await StreamResolver.resolveChzzkVod('2002', { vodKind: 'vod' });
+    assert.strictEqual(mpVod.platform, 'chzzk');
+    assert.strictEqual(mpVod.vodParts.length, 2, 'Shared liveOpenDate chain must merge P1 & P2 chronologically');
+    assert.strictEqual(mpVod.vodParts[0].videoNo, '2001');
+    assert.strictEqual(mpVod.vodParts[1].videoNo, '2002');
+    assert.strictEqual(mpVod.vodParts[1].cumulativeStartSec, 18000);
+    assert.strictEqual(mpVod.totalDurationSec, 25200);
+    assert.strictEqual(mpVod.preferredPartIndex, 1);
+    assert.strictEqual(mpVod.officialChapters[0].seconds, 18600, 'Official chapter on P2 must offset onto global timeline');
+
+    // Clip resolution automatically resolves originalLink pointing to P2 at 1800s (23:30 - 23:00)
+    const clipVod = await StreamResolver.resolveChzzkVod('CLIP123', { vodKind: 'clip' });
+    assert.strictEqual(clipVod.vodType, 'CLIP');
+    assert(clipVod.originalLink && clipVod.originalLink.type === 'vod' && clipVod.originalLink.platform === 'chzzk');
+    assert.strictEqual(clipVod.originalLink.titleNo, '2002');
+    assert.strictEqual(clipVod.originalLink.partIndex, 1);
+    assert.strictEqual(clipVod.originalLink.seekSeconds, 1800);
+
+    // Channel VODs & Clips list with cursor pagination
+    const chVods = await StreamResolver.fetchChzzkChannelVods('aaaa1111bbbb2222cccc3333dddd4444', { tab: 'review', page: 1 });
+    assert.strictEqual(chVods.items.length, 2);
+    assert.strictEqual(chVods.hasMore, true);
+    const chClips = await StreamResolver.fetchChzzkChannelVods('aaaa1111bbbb2222cccc3333dddd4444', { tab: 'clip' });
+    assert.strictEqual(chClips.items[0].titleNo, 'CLIP123');
+    assert.strictEqual(chClips.nextCursor, 'NEXT_UID');
+
+    // Comments with required deviceId header & timestamp extraction
+    const comments = await StreamResolver.fetchChzzkVodComments('2002');
+    assert.strictEqual(commentSawDeviceId, true, 'Chzzk comment request must include deviceId header');
+    assert.strictEqual(comments[0].regDate, '2026-12-26 02:00:00');
+    const extractedTs = vodUtils.extractTimestampsFromComments(comments, mpVod.vodParts, mpVod.totalDurationSec);
+    assert.strictEqual(extractedTs[0].seconds, 4520);
+
+    // Real-time collab VOD search by streamer name
+    const targetMs = vodUtils.parseKstDateTime('2026-12-25 23:30:00');
+    const collabHit = await StreamResolver.findChzzkVodByRealTime({ streamerQuery: '테스터', targetEpochMs: targetMs });
+    assert.strictEqual(collabHit.found, true);
+    assert.strictEqual(collabHit.videoNo, '2002');
+    assert.strictEqual(collabHit.seekSeconds, 1800);
+    assert.strictEqual(collabHit.globalSeconds, 19800);
+  } finally {
+    globalThis.fetch = origFetch33;
+  }
+
+  // e. Static plumbing checks across DNR 10018, background IPC, hls.js signed loader, Better Chzzk cue latency & Collab Sync UI
+  const accSrc33 = fs.readFileSync('core/account-manager.js', 'utf8');
+  const bgSrc33 = fs.readFileSync('background.js', 'utf8');
+  const js33 = fs.readFileSync('player/player.js', 'utf8');
+  const css33 = fs.readFileSync('player/player.css', 'utf8');
+
+  assert(accSrc33.includes('id: 10018') && accSrc33.includes('nng_comment_api') && accSrc33.includes('neonplayer/vodplay'), 'AccountManager must register DNR rule 10018 for Chzzk comments & NeonPlayer');
+  assert(
+    bgSrc33.includes("case 'GET_CHANNEL_VODS':") &&
+      bgSrc33.includes("case 'GET_VOD_COMMENTS':") &&
+      bgSrc33.includes("case 'GET_CHZZK_VOD_CHAT_CHUNK':") &&
+      bgSrc33.includes("case 'GET_VOD_CLIP_MAP':") &&
+      bgSrc33.includes("case 'FIND_VOD_BY_TIME':"),
+    'background.js must route unified Chzzk/SOOP VOD/Clip/Chat/Comment/POV IPC actions'
+  );
+  assert(
+    js33.includes('SignedQueryHlsLoader') &&
+      js33.includes('readChzzkCueLatencySec()') &&
+      js33.includes('com.navercorp.nmss.timestamp') &&
+      js33.includes("item.platform === 'soop' || item.platform === 'chzzk'") &&
+      js33.includes('syncAllVodSlotsToSlot(') &&
+      js33.includes('jumpSlotToWallClockInput(') &&
+      js33.includes('btn-vod-sync-all') &&
+      js33.includes('data-vod-nudge'),
+    'player.js must wire Chzzk signed HLS loader, nmss cue latency, Chzzk sidebar VOD browser, hover wall-clock time, and cross-platform collab sync toolbar'
+  );
+  assert(
+    css33.includes('.vod-pov-plat.is-chzzk') &&
+      css33.includes('.vod-sync-fine-group') &&
+      css33.includes('.vod-tb-time-input'),
+    'player.css must style cross-platform POV badges and sync fine-tune controls'
+  );
+  console.log('  Pass: Chzzk VOD/Clip playback, __gda__ propagation, multi-part chain, chat replay, comments, collab sync & nmss cue latency verified.');
+
+  console.log('[Test 34] VOD Keyboard Shortcuts, Playback Speed, Inline Time Jump, Official Storyboard Fine-Scrubbing & 1-Click Downloads');
+  // a. Chzzk <nvod:SeekingThumbnail> XML parsing + 0-indexed sprite frame coordinates
+  const sampleChzzkXml = `
+    <MPD>
+      <nvod:Thumbnails>
+        <nvod:SeekingThumbnail type="l_10x10">
+          <nvod:Page total="6" row="10" column="10" totalPieceSize="576"/>
+          <nvod:Piece width="320" height="180" intervalType="millisecond" interval="60000"/>
+          <nvod:Source patternType="sequence_pattern">https://resources-rmcnmv.akamaized.net/test/sprite_#.jpg</nvod:Source>
+        </nvod:SeekingThumbnail>
+      </nvod:Thumbnails>
+    </MPD>`;
+  const chzzkSb = vodUtils.parseChzzkSeekingThumbnailXml(sampleChzzkXml);
+  assert(chzzkSb && chzzkSb.rows === 10 && chzzkSb.cols === 10 && chzzkSb.intervalSec === 60 && chzzkSb.totalPieces === 576);
+  const chzzkFrame0 = vodUtils.getVodStoryboardFrame([{ durationSec: 34500, cumulativeStartSec: 0, storyboard: chzzkSb }], 0);
+  assert.strictEqual(chzzkFrame0.url, 'https://resources-rmcnmv.akamaized.net/test/sprite_0.jpg');
+  assert.strictEqual(chzzkFrame0.col, 0);
+  assert.strictEqual(chzzkFrame0.row, 0);
+  // 125 minutes = piece 125 -> page 1 (0-indexed), inPage 25 -> row 2, col 5
+  const chzzkFrame125 = vodUtils.getVodStoryboardFrame([{ durationSec: 34500, cumulativeStartSec: 0, storyboard: chzzkSb }], 125 * 60);
+  assert.strictEqual(chzzkFrame125.url, 'https://resources-rmcnmv.akamaized.net/test/sprite_1.jpg');
+  assert.strictEqual(chzzkFrame125.row, 2);
+  assert.strictEqual(chzzkFrame125.col, 5);
+  assert.strictEqual(chzzkFrame125.bgSize, '1000% 1000%');
+
+  // b. SOOP SnapshotLoad.php 1-indexed 10x10 (3s/tile) storyboard coordinates across multi-part boundary
+  const soopSbParts = [
+    { durationSec: 13500, cumulativeStartSec: 0, snapshotUrl: 'https://videoimg.sooplive.com/php/SnapshotLoad.php?rowKey=p1_t&column=' },
+    { durationSec: 18000, cumulativeStartSec: 13500, snapshotUrl: 'https://videoimg.sooplive.com/php/SnapshotLoad.php?rowKey=p2_t&column=' }
+  ];
+  // 315s on P1 -> tileIdx 105 -> column=2 (1-indexed), inPage=5 -> row 0, col 5
+  const soopFrameP1 = vodUtils.getVodStoryboardFrame(soopSbParts, 315);
+  assert.strictEqual(soopFrameP1.url, 'https://videoimg.sooplive.com/php/SnapshotLoad.php?rowKey=p1_t&column=2');
+  assert.strictEqual(soopFrameP1.row, 0);
+  assert.strictEqual(soopFrameP1.col, 5);
+  // 13509s -> P2 local 9s -> tileIdx 3 -> column=1, row 0, col 3
+  const soopFrameP2 = vodUtils.getVodStoryboardFrame(soopSbParts, 13509);
+  assert.strictEqual(soopFrameP2.url, 'https://videoimg.sooplive.com/php/SnapshotLoad.php?rowKey=p2_t&column=1');
+  assert.strictEqual(soopFrameP2.row, 0);
+  assert.strictEqual(soopFrameP2.col, 3);
+
+  // c. Full-video filename builder (clean naming without range tag)
+  const fullNameMp4 = archiveMod33.buildVodClipFilename({ bjId: 'gosegu2', titleNo: '216425309', title: '시상식 P1', ext: 'mp4', isFull: true });
+  assert.strictEqual(fullNameMp4, 'gosegu2_216425309_시상식 P1.mp4');
+  const fullNameTs = archiveMod33.buildVodClipFilename({ bjId: '괴물쥐', titleNo: '16855322', title: '괴물컵', ext: 'ts', isFull: true });
+  assert.strictEqual(fullNameTs, '괴물쥐_16855322_괴물컵.ts');
+
+  // d. Static plumbing verification for keyboard shortcuts, speed control, inline time jump, filmstrip & all 4 download entry points
+  const resolverSrc34 = fs.readFileSync('core/stream-resolver.js', 'utf8');
+  const js34 = fs.readFileSync('player/player.js', 'utf8');
+  const css34 = fs.readFileSync('player/player.css', 'utf8');
+
+  assert(
+    resolverSrc34.includes('parseChzzkSeekingThumbnailXml') &&
+      resolverSrc34.includes('snapshotUrl'),
+    'StreamResolver must expose official Chzzk SeekingThumbnail and SOOP snapshotUrl storyboards'
+  );
+  assert(
+    js34.includes('initVodKeyboardControls()') &&
+      js34.includes("e.key === 'ArrowRight'") &&
+      js34.includes("e.key === 'ArrowLeft'") &&
+      js34.includes("e.code === 'Space'") &&
+      js34.includes('showVodSpeedMenu(') &&
+      js34.includes('setVodPlaybackRate(') &&
+      js34.includes('vod-time-input-') &&
+      js34.includes('renderVodFineFilmstrip(') &&
+      js34.includes('updateVodHoverPreview(') &&
+      js34.includes('downloadCurrentVodFull()') &&
+      js34.includes('downloadVodItemDirect(') &&
+      js34.includes('data-vod-dl-idx=') &&
+      js34.includes('data-dl-clip-url=') &&
+      js34.includes("action === 'vod-download'"),
+    'player.js must wire keyboard hold/tap controls, playback speed, inline timestamp jump, pull-up filmstrip preview, and all 4 1-click download entry points'
+  );
+  assert(
+    css34.includes('.vod-filmstrip-panel') &&
+      css34.includes('.vod-filmstrip-needle') &&
+      css34.includes('.vod-preview-thumb') &&
+      css34.includes('.vod-key-hud') &&
+      css34.includes('.btn-vod-speed') &&
+      css34.includes('.vod-time-input') &&
+      css34.includes('.vod-card-dl-btn'),
+    'player.css must style the fine-scrub filmstrip, preview thumb, key HUD, speed button, inline time input, and card download button'
+  );
+  console.log('  Pass: VOD keyboard shortcuts, playback speed, inline time jump, official storyboards, fine-scrub filmstrip & 1-click downloads verified.');
+
+  console.log('[Test 35] Chzzk Geo-Restriction (code 9004 / v3 krOnlyViewing / blindType ABROAD) Detection & Sidebar Badge');
+  const origFetch35 = globalThis.fetch;
+  try {
+    // 1. Overseas IP: v2 returns HTTP 500 code 9004 -> falls back to v3 and reports accurate Korean-only message
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/service/v2/channels/4de764d9dad3b25602284be6db3ac647/live-detail')) {
+        return { ok: false, status: 500, json: async () => ({ code: 9004, message: '해외 시청 불가능한 컨텐츠 입니다.' }) };
+      }
+      if (s.includes('/service/v3/channels/4de764d9dad3b25602284be6db3ac647/live-detail')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 200,
+            content: {
+              status: 'OPEN',
+              liveTitle: '삼국지 적벽대전까지 !',
+              liveCategoryValue: '드라마',
+              concurrentUserCount: 4880,
+              krOnlyViewing: true,
+              blindType: 'ABROAD',
+              livePlaybackJson: null,
+              channel: { channelId: '4de764d9dad3b25602284be6db3ac647', channelName: '드라마같이보기' }
+            }
+          })
+        };
+      }
+      if (s.includes('/service/v1/channels/followings')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 200,
+            content: {
+              followingList: [{
+                channel: { channelId: '4de764d9dad3b25602284be6db3ac647', channelName: '드라마같이보기', openLive: true },
+                streamer: { openLive: true },
+                liveInfo: { liveTitle: '삼국지 적벽대전까지 !', concurrentUserCount: 4880, krOnlyViewing: true }
+              }]
+            }
+          })
+        };
+      }
+      return { ok: false, status: 404, json: async () => null };
+    };
+
+    const geoRes = await StreamResolver.resolveChzzk('4de764d9dad3b25602284be6db3ac647');
+    assert.strictEqual(geoRes.isLive, false);
+    assert.strictEqual(geoRes.geoRestricted, true);
+    assert.strictEqual(geoRes.krOnlyViewing, true);
+    assert.strictEqual(geoRes.streamer, '드라마같이보기');
+    assert(geoRes.message.includes('仅限韩国地区观看'), 'Overseas geo-blocked Chzzk stream must report Korean-only restriction clearly');
+
+    const chzzkFollows = await AccountManager.fetchChzzkFollowings();
+    assert.strictEqual(chzzkFollows[0].geoRestricted, true, 'Chzzk following item with krOnlyViewing=true must set geoRestricted=true for 限区 badge');
+  } finally {
+    globalThis.fetch = origFetch35;
+  }
+
+  // Verify SOOP live archive file_order & startFileOrder UI surfacing for >5h multi-part streams
+  const sr35 = fs.readFileSync('core/stream-resolver.js', 'utf8');
+  const dl35 = fs.readFileSync('player/soop-archive-downloader.js', 'utf8');
+  const pl35 = fs.readFileSync('player/player.js', 'utf8');
+  assert(sr35.includes('fileOrder: Math.max(1, parseInt(data.file_order, 10) || 1)'), 'getSoopCatchReplay must expose fileOrder');
+  assert(dl35.includes('startFileOrder') && dl35.includes('startFileStart'), 'SoopArchiveDownloadManager must persist startFileOrder and startFileStart');
+  assert(pl35.includes('task.startFileOrder || task.fileOrder') && pl35.includes('直播已切至第'), 'player.js must display P{N} start segment notice for multi-part live archives');
+  console.log('  Pass: Chzzk overseas geo-restriction detection (code 9004 -> v3 fallback), sidebar 限区 flag & SOOP live file_order surfacing verified.');
+
+  console.log('[Test 36] v1.5.0 Release Version Parity & Full Audit Bug Fixes');
+  const manifest36 = JSON.parse(fs.readFileSync('manifest.json', 'utf8'));
+  const pkg36 = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+  const popupHtml36 = fs.readFileSync('popup/popup.html', 'utf8');
+  assert.strictEqual(manifest36.version, '1.5.0', 'manifest.json version must be 1.5.0');
+  assert.strictEqual(pkg36.version, '1.5.0', 'package.json version must be 1.5.0');
+  assert(popupHtml36.includes('<div class="version">v1.5.0</div>'), 'popup/popup.html version must be v1.5.0');
+
+  const pl36 = fs.readFileSync('player/player.js', 'utf8');
+  assert(pl36.includes("'modal-preferences'") && !pl36.includes("'modal-prefs'"), 'VOD keyboard modal guard must check #modal-preferences');
+  assert(pl36.includes('const manifestUrl = d.streamUrl || d.vodParts?.[0]?.url;'), 'downloadVodItemDirect must prefer active part d.streamUrl');
+  assert(pl36.includes("e?.type === 'mousedown' && e.button !== 0"), 'Fine-scrubbing mousedown must ignore non-left clicks');
+  assert(pl36.includes('this._cleanupFineDrag?.();'), 'StreamSlot.destroy must clean up fine-scrubbing window listeners');
+  assert(pl36.includes('this.vodCtrl?.resetForNewVod();') && pl36.includes('if (this.vodSeekTip) this.vodSeekTip.style.display'), 'applyVodModeUI(false) must reset vodCtrl state and hide seek tooltip');
+
+  const vc36 = fs.readFileSync('player/vod-playback-controller.js', 'utf8');
+  assert(vc36.includes('_fullSubsByLangPart') && vc36.includes('st.nextMs = retryMs + 1;'), 'VodPlaybackController must bucket full subtitles per part and recover Chzzk chat nextMs on error');
+
+  const dl36 = fs.readFileSync('player/soop-archive-downloader.js', 'utf8');
+  assert(dl36.includes('playlist.isEndlist || noNewPolls % 4 === 0'), 'Archive downloader must periodically probe for silent file_order rollover');
+
+  const ms36 = fs.readFileSync('player/multi-sync-manager.js', 'utf8');
+  assert(ms36.includes('ch.tapNode.port.onmessage = null') && ms36.includes('ch.slot.isVodMode ? (ch.slot.vodPlaybackRate || 1.0) : 1.0'), 'MultiSyncManager must detach worklet onmessage and preserve vodPlaybackRate');
+  console.log('  Pass: v1.5.0 version parity and all audited bug fixes verified.');
+
   console.log('\nAll integration tests passed successfully.');
 }
 

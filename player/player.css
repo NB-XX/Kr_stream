@@ -1273,17 +1273,15 @@ video {
   margin: 3px 0;
 }
 
-/* 底部工具栏 (Controls Bar) */
+/* 底部工具栏 (Controls Bar - 直播单行 / 录播合并进度条与操作行) */
 .slot-controls {
   position: absolute;
   bottom: 0;
   left: 0;
   right: 0;
-  height: 38px;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 8px;
+  flex-direction: column;
+  padding: 0;
   background: rgba(9, 9, 11, 0.94);
   border-top: 1px solid var(--border-subtle);
   opacity: 0;
@@ -1291,14 +1289,40 @@ video {
   z-index: 20;
 }
 
-.stream-slot:hover .slot-controls {
+.slot-controls-main {
+  height: 38px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px;
+  box-sizing: border-box;
+  gap: 6px;
+}
+
+.stream-slot:hover .slot-controls,
+.slot-controls.vod-pinned {
   opacity: 1;
+}
+
+.stream-slot.is-vod-mode:hover .slot-subtitle-overlay,
+.stream-slot.is-vod-mode:has(.slot-controls.vod-pinned) .slot-subtitle-overlay {
+  bottom: 76px;
 }
 
 .controls-left, .controls-right {
   display: flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+}
+
+.controls-left {
+  overflow: hidden;
+}
+
+.controls-right {
+  flex-shrink: 0;
 }
 
 .ctrl-icon-btn {
@@ -1331,7 +1355,7 @@ video {
 }
 
 /* 缩短时差、追帧与时光机按钮 */
-.btn-ctrl-latency, .btn-ctrl-catchup, .btn-ctrl-replay, .btn-ctrl-sub-history {
+.btn-ctrl-latency, .btn-ctrl-catchup, .btn-ctrl-replay, .btn-ctrl-sub-history, .btn-ctrl-archive-dl, .btn-ctrl-vod-stat, .btn-ctrl-vod-tl, .btn-ctrl-vod-clip {
   border: 1px solid var(--border-default);
   background: var(--bg-surface-2);
   gap: 3px;
@@ -1339,20 +1363,20 @@ video {
   font-size: 10px;
 }
 
-.btn-ctrl-latency:hover, .btn-ctrl-catchup:hover, .btn-ctrl-replay:hover, .btn-ctrl-sub-history:hover {
+.btn-ctrl-latency:hover, .btn-ctrl-catchup:hover, .btn-ctrl-replay:hover, .btn-ctrl-sub-history:hover, .btn-ctrl-archive-dl:hover, .btn-ctrl-vod-stat:hover, .btn-ctrl-vod-tl:hover, .btn-ctrl-vod-clip:hover {
   border-color: var(--border-hover);
   background: var(--bg-surface-hover);
   color: var(--fg-primary);
 }
 
-.btn-ctrl-latency.active, .btn-ctrl-catchup.active, .btn-ctrl-replay.active {
+.btn-ctrl-latency.active, .btn-ctrl-catchup.active, .btn-ctrl-replay.active, .btn-ctrl-vod-stat.active, .btn-ctrl-vod-tl.active, .btn-ctrl-vod-clip.active {
   background: var(--accent-primary);
   color: var(--fg-inverse);
   border-color: var(--accent-primary);
   font-weight: 600;
 }
 
-.ctrl-btn-tag, .ctrl-replay-tag, .btn-sub-history-tag, .btn-subs-tag {
+.ctrl-btn-tag, .ctrl-replay-tag, .btn-sub-history-tag, .btn-subs-tag, .ctrl-archive-dl-tag, .ctrl-vod-stat-tag, .ctrl-vod-tl-tag, .ctrl-vod-clip-tag {
   font-size: 10px;
 }
 
@@ -2760,6 +2784,11 @@ body.mode-standalone .stream-slot {
   .btn-subs-tag,
   .btn-danmaku-tag,
   .btn-sub-history-tag,
+  .ctrl-archive-dl-tag,
+  .ctrl-vod-stat-tag,
+  .ctrl-vod-tl-tag,
+  .ctrl-vod-clip-tag,
+  .vod-wall-time,
   [id^="record-txt-"],
   .volume-box .vol-text {
     display: none !important;
@@ -2767,7 +2796,7 @@ body.mode-standalone .stream-slot {
 }
 
 @container slot (max-width: 600px) {
-  .slot-controls {
+  .slot-controls-main {
     height: 34px !important;
     padding: 0 4px !important;
   }
@@ -2810,6 +2839,14 @@ body.mode-standalone .stream-slot {
   .slot-streamer-label {
     max-width: 80px !important;
     font-size: 11px !important;
+  }
+  .vod-time-text {
+    font-size: 9px !important;
+    margin-left: 2px !important;
+  }
+  .vod-part-btn {
+    padding: 1px 4px !important;
+    font-size: 9px !important;
   }
 }
 
@@ -3252,4 +3289,1423 @@ body.mode-standalone .stream-slot {
 
 .yt-sc-media + .yt-sc-msg {
   margin-top: 6px;
+}
+
+/* ===================================================================
+   SOOP 全量从头下载任务面板
+   =================================================================== */
+.btn-downloads {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.download-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent-primary);
+  color: var(--fg-inverse);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.download-panel {
+  position: fixed;
+  top: 44px;
+  right: 12px;
+  width: 360px;
+  max-width: calc(100vw - 24px);
+  max-height: min(520px, calc(100vh - 64px));
+  background: rgba(16, 16, 20, 0.96);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  z-index: 320;
+  overflow: hidden;
+}
+
+.download-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.download-panel-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.dl-input-row {
+  display: flex;
+  gap: 6px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.dl-input-row input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  color: var(--fg-primary);
+  font-size: 11px;
+  padding: 5px 8px;
+  outline: none;
+}
+
+.dl-input-row input:focus {
+  border-color: var(--accent-primary);
+}
+
+.dl-input-row .btn-primary {
+  flex-shrink: 0;
+  padding: 5px 10px;
+  font-size: 11px;
+}
+
+.dl-task-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dl-empty {
+  color: var(--fg-muted);
+  font-size: 12px;
+  text-align: center;
+  padding: 26px 0;
+}
+
+.dl-task-item {
+  background: var(--bg-surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dl-task-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dl-task-meta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dl-task-meta.is-error {
+  color: #f87171;
+}
+
+.dl-progress-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--bg-surface-3);
+  overflow: hidden;
+}
+
+.dl-progress-fill {
+  height: 100%;
+  background: var(--accent-primary);
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.dl-progress-fill.is-tailing {
+  background: #22c55e;
+}
+
+.dl-progress-fill.is-reconnecting {
+  background: #f59e0b;
+}
+
+.dl-progress-fill.is-error {
+  background: #ef4444;
+}
+
+.dl-task-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.dl-task-actions button {
+  font-size: 11px;
+  padding: 3px 8px;
+}
+
+body.mode-standalone .download-panel {
+  top: 10px;
+}
+
+/* 视频右键二级菜单 */
+#video-context-menu {
+  z-index: 10010;
+  min-width: 152px;
+}
+
+/* ===================================================================
+   SOOP 录像 / 切片 / Catch 统一底栏、热度曲线、切片标记与五标签导览面板
+   =================================================================== */
+.vod-bar {
+  display: none;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 10px 3px;
+  background: transparent;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.vod-bar.active {
+  display: flex;
+}
+
+.vod-stat-wrap {
+  display: none;
+  position: relative;
+  width: 100%;
+  height: 48px;
+  box-sizing: border-box;
+  border-radius: var(--radius-xs);
+  background: rgba(9, 9, 11, 0.6);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.vod-stat-wrap.active {
+  display: block;
+}
+
+.vod-stat-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.vod-stat-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.65);
+  pointer-events: none;
+}
+
+.vod-stat-tip {
+  position: absolute;
+  top: 3px;
+  padding: 1px 6px;
+  border-radius: 2px;
+  background: rgba(9, 9, 11, 0.9);
+  border: 1px solid var(--border-default);
+  color: var(--fg-primary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.vod-seek-track-wrap {
+  position: relative;
+  width: 100%;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.vod-chapter-splits {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.vod-chapter-split {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 3px;
+  height: 9px;
+  background: #09090b;
+  border-radius: 1px;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.2);
+}
+
+.vod-seek-tip {
+  position: absolute;
+  bottom: 16px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: rgba(9, 9, 11, 0.94);
+  border: 1px solid var(--border-default);
+  color: var(--fg-primary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  white-space: pre-line;
+  text-align: center;
+  line-height: 1.35;
+  pointer-events: none;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.65);
+}
+
+.vod-seek-tip.has-thumb {
+  padding: 3px;
+}
+
+.vod-preview-thumb {
+  width: 160px;
+  height: 90px;
+  border-radius: 2px;
+  background-color: #09090b;
+  background-repeat: no-repeat;
+  flex-shrink: 0;
+}
+
+.vod-preview-label {
+  padding: 1px 4px;
+}
+
+/* YouTube 风格按住进度条上提精细定位胶片带 */
+.vod-filmstrip-panel {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 10px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 0 5px;
+  background: rgba(9, 9, 11, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.72);
+  pointer-events: none;
+  z-index: 12;
+  overflow: hidden;
+}
+
+.vod-filmstrip-viewport {
+  position: relative;
+  width: 100%;
+  height: 64px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.vod-filmstrip-track {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  will-change: transform;
+}
+
+.vod-filmstrip-tile {
+  position: relative;
+  width: 110px;
+  height: 62px;
+  flex-shrink: 0;
+  border-radius: 2px;
+  background-color: #18181b;
+  background-repeat: no-repeat;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.vod-filmstrip-tile.is-center {
+  border-color: rgba(255, 255, 255, 0.85);
+}
+
+.vod-filmstrip-tile.is-blank {
+  background-image: linear-gradient(90deg, rgba(255,255,255,0.06) 1px, transparent 1px);
+  background-size: 22px 100%;
+}
+
+.vod-filmstrip-tile-time {
+  position: absolute;
+  right: 3px;
+  bottom: 2px;
+  padding: 0 3px;
+  border-radius: 2px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #e4e4e7;
+  font-family: var(--font-mono);
+  font-size: 9px;
+}
+
+.vod-filmstrip-needle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: #ffffff;
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.85);
+  z-index: 3;
+}
+
+.vod-filmstrip-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: #ffffff;
+  letter-spacing: 0.3px;
+}
+
+/* 画面顶部居中方向键 / 倍速反馈胶囊 */
+.vod-key-hud {
+  position: absolute;
+  top: 12%;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(9, 9, 11, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  pointer-events: none;
+  z-index: 35;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
+}
+
+/* 倍速按钮与原地时间戳输入框 */
+.btn-vod-speed {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  min-width: 34px;
+  padding: 0 6px;
+}
+
+.btn-vod-speed.active {
+  color: #38bdf8 !important;
+  border-color: rgba(56, 189, 248, 0.45) !important;
+  background: rgba(56, 189, 248, 0.14) !important;
+}
+
+.vod-speed-menu {
+  z-index: 10010;
+  min-width: 88px;
+}
+
+.vod-time-input {
+  width: 72px;
+  height: 22px;
+  box-sizing: border-box;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--accent-primary);
+  border-radius: var(--radius-xs);
+  color: var(--fg-primary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 0 5px;
+  margin-left: 4px;
+  text-align: center;
+  outline: none;
+}
+
+.vod-card-dl-btn {
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 4px 9px;
+  white-space: nowrap;
+}
+
+.vod-clip-markers {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -4px;
+  height: 6px;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.vod-clip-marker {
+  position: absolute;
+  top: 0;
+  width: 6px;
+  height: 6px;
+  padding: 0;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  border: 1px solid #09090b;
+  background: #38bdf8;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.vod-clip-marker.is-catch {
+  background: #f59e0b;
+}
+
+.vod-clip-marker:hover {
+  transform: translateX(-50%) scale(1.4);
+}
+
+.vod-wall-time {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  margin-left: 4px;
+}
+
+.vod-stat-menu {
+  z-index: 10010;
+  min-width: 112px;
+}
+
+.vod-clip-bar {
+  display: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--bg-surface-1);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+}
+
+.vod-clip-bar.active {
+  display: flex;
+}
+
+.vod-clip-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.vod-clip-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--fg-secondary);
+}
+
+.vod-clip-field input {
+  width: 68px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  color: var(--fg-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 6px;
+  text-align: center;
+  outline: none;
+}
+
+.vod-clip-field input:focus {
+  border-color: var(--accent-primary);
+}
+
+.vod-clip-btn-sm {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  color: var(--fg-secondary);
+  font-size: 10px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+.vod-clip-btn-sm:hover {
+  border-color: var(--border-hover);
+  color: var(--fg-primary);
+}
+
+.vod-clip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vod-clip-actions button {
+  font-size: 11px;
+  padding: 3px 9px;
+}
+
+.vod-seek-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vod-seek-slider {
+  flex: 1;
+  width: 100%;
+  margin: 0;
+  accent-color: var(--accent-primary);
+  cursor: pointer;
+  height: 4px;
+}
+
+.vod-time-text {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--fg-secondary);
+  white-space: nowrap;
+  margin-left: 4px;
+  padding: 2px 4px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.vod-time-text:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--fg-primary);
+}
+
+.vod-meta-row {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vod-meta-row.active {
+  display: flex;
+}
+
+.vod-parts-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.vod-part-btn {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  color: var(--fg-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+
+.vod-part-btn:hover {
+  border-color: var(--border-hover);
+  color: var(--fg-primary);
+}
+
+.vod-part-btn.active {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: var(--fg-inverse);
+  font-weight: 600;
+}
+
+.btn-vod-origin {
+  background: rgba(0, 174, 236, 0.14);
+  border: 1px solid rgba(0, 174, 236, 0.45);
+  border-radius: var(--radius-xs);
+  color: #38bdf8;
+  font-size: 11px;
+  padding: 2px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-vod-origin:hover {
+  background: rgba(0, 174, 236, 0.25);
+  color: #fff;
+}
+
+/* 录像与切片浏览器弹窗 */
+.vod-browser-modal-box {
+  width: 680px;
+  max-width: 94vw;
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.vod-browser-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.vod-browser-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.vod-tab-btn, .vod-tl-tab {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  color: var(--fg-secondary);
+  font-size: 11px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+.vod-tab-btn.active, .vod-tl-tab.active {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: var(--fg-inverse);
+  font-weight: 600;
+}
+
+.vod-browser-search {
+  display: inline-flex;
+  gap: 6px;
+  flex: 1;
+  max-width: 280px;
+}
+
+.vod-browser-search input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  color: var(--fg-primary);
+  font-size: 11px;
+  padding: 4px 8px;
+  outline: none;
+}
+
+.vod-browser-search input:focus {
+  border-color: var(--accent-primary);
+}
+
+.vod-browser-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 220px;
+}
+
+.vod-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-1);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.vod-card:hover {
+  border-color: var(--accent-primary);
+  background: var(--bg-surface-2);
+}
+
+.vod-thumb-wrap {
+  position: relative;
+  width: 120px;
+  height: 68px;
+  flex-shrink: 0;
+  border-radius: 3px;
+  overflow: hidden;
+  background: #09090b;
+}
+
+.vod-thumb-wrap img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.vod-dur-badge {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  background: rgba(0, 0, 0, 0.82);
+  color: #fff;
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.vod-card-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.vod-card-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.vod-card-meta {
+  font-size: 11px;
+  color: var(--fg-muted);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vod-browser-footer {
+  padding: 10px 14px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  justify-content: center;
+}
+
+.vod-empty {
+  color: var(--fg-muted);
+  font-size: 12px;
+  text-align: center;
+  padding: 36px 0;
+}
+
+/* 评论区时间戳侧浮面板 */
+.vod-timeline-panel {
+  position: fixed;
+  top: 44px;
+  right: 12px;
+  width: 380px;
+  max-width: calc(100vw - 24px);
+  max-height: min(600px, calc(100vh - 64px));
+  background: rgba(16, 16, 20, 0.96);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  z-index: 330;
+  overflow: hidden;
+}
+
+.vod-panel-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.vod-tb-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vod-tb-row select,
+.vod-tb-row input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  color: var(--fg-primary);
+  font-size: 11px;
+  padding: 4px 7px;
+  outline: none;
+}
+
+.vod-tb-row select:focus,
+.vod-tb-row input[type="text"]:focus {
+  border-color: var(--accent-primary);
+}
+
+.vod-tb-row button {
+  font-size: 11px;
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+
+.vod-tb-meta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--fg-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.vod-sub-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 5px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-1);
+  border-left: 2px solid transparent;
+  cursor: pointer;
+}
+
+.vod-sub-row:hover {
+  background: var(--bg-surface-2);
+}
+
+.vod-sub-row.active {
+  background: rgba(56, 189, 248, 0.14);
+  border-left-color: #38bdf8;
+}
+
+.vod-sub-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--fg-secondary);
+}
+
+.vod-clip-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-1);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+}
+
+.vod-clip-card:hover {
+  border-color: var(--border-hover);
+  background: var(--bg-surface-2);
+}
+
+.vod-clip-kind {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+  flex-shrink: 0;
+}
+
+.vod-clip-kind.is-catch {
+  background: rgba(245, 158, 11, 0.18);
+  color: #f59e0b;
+}
+
+.vod-pov-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-1);
+  border: 1px solid var(--border-subtle);
+}
+
+.vod-pov-plat {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  padding: 1px 4px;
+  border-radius: 2px;
+  flex-shrink: 0;
+  letter-spacing: 0.2px;
+}
+
+.vod-pov-plat.is-chzzk {
+  background: rgba(0, 255, 163, 0.14);
+  color: #00ffa3;
+}
+
+.vod-pov-plat.is-soop {
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+}
+
+.vod-pov-plat-select {
+  flex: 0 0 auto !important;
+  width: 68px;
+}
+
+.vod-tb-time-input {
+  width: 92px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  color: var(--fg-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 3px 6px;
+  outline: none;
+  color-scheme: dark;
+}
+
+.vod-tb-time-input:focus {
+  border-color: var(--accent-primary);
+}
+
+.vod-tb-btn-xs {
+  font-size: 10px;
+  padding: 2px 7px;
+  white-space: nowrap;
+}
+
+.vod-sync-fine-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+}
+
+.vod-sync-fine-group button {
+  padding: 2px 5px !important;
+  font-family: var(--font-mono);
+  font-size: 10px !important;
+}
+
+.vod-pov-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vod-pov-actions {
+  display: inline-flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.vod-pov-actions button {
+  font-size: 10px;
+  padding: 2px 7px;
+}
+
+body.mode-standalone .vod-timeline-panel {
+  top: 10px;
+}
+
+.vod-timeline-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.vod-timeline-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.vod-timeline-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vod-ts-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-1);
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+
+.vod-ts-item:hover {
+  border-color: var(--border-hover);
+  background: var(--bg-surface-2);
+}
+
+.vod-ts-time {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #38bdf8;
+  flex-shrink: 0;
+  padding-top: 1px;
+}
+
+.vod-ts-label {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fg-primary);
+  word-break: break-word;
+}
+
+.vod-ts-clip-btns {
+  display: inline-flex;
+  gap: 3px;
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
+.vod-ts-item:hover .vod-ts-clip-btns {
+  opacity: 1;
+}
+
+.vod-comment-item {
+  padding: 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-1);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vod-comment-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.vod-comment-author {
+  color: var(--fg-primary);
+  font-weight: 600;
+}
+
+.vod-comment-date {
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.vod-comment-body {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--fg-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.vod-inline-ts {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: #38bdf8;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+/* ===================================================================
+   多屏音频同步与独麦自动开麦面板
+   =================================================================== */
+.btn-sync-hub {
+  position: relative;
+}
+
+.sync-active-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.7);
+  margin-left: 2px;
+}
+
+.sync-panel {
+  position: fixed;
+  top: 44px;
+  right: 12px;
+  width: 372px;
+  max-width: calc(100vw - 24px);
+  max-height: min(560px, calc(100vh - 64px));
+  background: rgba(16, 16, 20, 0.96);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  z-index: 325;
+  overflow: hidden;
+}
+
+body.mode-standalone .sync-panel {
+  top: 10px;
+}
+
+.sync-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.sync-panel-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.sync-panel-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.sync-actions-row,
+.sync-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sync-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sync-btn-group button {
+  font-size: 11px;
+  padding: 4px 10px;
+}
+
+.sync-switch-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--fg-primary);
+  cursor: pointer;
+}
+
+.sync-smart-opts {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-1);
+  border: 1px solid var(--border-subtle);
+}
+
+.sync-opt-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--fg-secondary);
+}
+
+.sync-opt-field input[type="range"] {
+  width: 78px;
+  accent-color: var(--accent-primary);
+  cursor: pointer;
+}
+
+.sync-quiet-group {
+  display: inline-flex;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+}
+
+.sync-quiet-btn {
+  background: var(--bg-surface-2);
+  border: none;
+  border-right: 1px solid var(--border-default);
+  color: var(--fg-secondary);
+  font-size: 10px;
+  padding: 3px 7px;
+  cursor: pointer;
+}
+
+.sync-quiet-btn:last-child {
+  border-right: none;
+}
+
+.sync-quiet-btn.active {
+  background: var(--accent-primary);
+  color: var(--fg-inverse);
+  font-weight: 600;
+}
+
+.sync-slot-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sync-slot-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-1);
+  border: 1px solid var(--border-subtle);
+}
+
+.sync-voice-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--border-hover);
+  flex-shrink: 0;
+  transition: background 0.12s ease, box-shadow 0.12s ease;
+}
+
+.sync-voice-dot.speaking {
+  background: #22c55e;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.75);
+}
+
+.sync-slot-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sync-role-select {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  color: var(--fg-primary);
+  font-size: 10px;
+  padding: 2px 5px;
+  outline: none;
+  cursor: pointer;
+}
+
+.sync-offset-text {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--fg-secondary);
+  min-width: 46px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.sync-nudge-group {
+  display: inline-flex;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.sync-nudge-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  color: var(--fg-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.sync-nudge-btn:hover:not(:disabled) {
+  border-color: var(--border-hover);
+  color: var(--fg-primary);
+}
+
+.sync-nudge-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.sync-empty {
+  color: var(--fg-muted);
+  font-size: 12px;
+  text-align: center;
+  padding: 28px 0;
 }

@@ -27,3 +27,8 @@ node_modules/
 .idea/
 *.swp
 *.swo
+
+# Python bytecode & local CLI download output
+__pycache__/
+*.py[cod]
+downloader/downloads/

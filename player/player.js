@@ -15,6 +15,28 @@ import { SOOP_CATEGORY_MAP } from '../core/soop-categories.js';
 import { SubtitleEngine, SUBTITLE_LANGS } from './subtitle-engine.js';
 import { DanmakuEngine } from './danmaku-engine.js';
 import { SuperChatEngine } from './superchat-engine.js';
+import {
+  SoopArchiveDownloadManager,
+  parseSoopTarget,
+  buildArchiveFilename,
+  buildVodClipFilename,
+  formatArchiveDuration,
+  formatArchiveBytes
+} from './soop-archive-downloader.js';
+import {
+  extractTimestampsFromComments,
+  formatVodTime,
+  formatWallClockTime,
+  formatShortWallClockTime,
+  computeVodWallClockMs,
+  findVodPositionForEpochMs,
+  appendAuthQueryIfMissing,
+  getVodStoryboardFrame,
+  parseTimeInput,
+  mapGlobalSecondsToPart
+} from './soop-vod-utils.js';
+import { MultiSyncManager } from './multi-sync-manager.js';
+import { VodPlaybackController } from './vod-playback-controller.js';
 
 const DEFAULT_USER_PREFS = {
   autoSc: true,
@@ -62,6 +84,13 @@ class StreamSlot {
     this.hls = null;
     this.audioCtx = null;
     this.gainNode = null;
+    this._audioBus = null;
+    this.volumePercent = 100;
+    this._lastNonZeroVolume = 100;
+    this.isAudioSyncControllingRate = false;
+    this.isAudioSynced = false;
+    this._syncSeekGraceUntil = 0;
+    this._origSynchronizeToLiveEdge = null;
     this.mediaRecorder = null;
     this.recordedChunks = [];
     this.recordingTimer = null;
@@ -110,10 +139,27 @@ class StreamSlot {
     this.lastFrameCheckTime = 0;
     this.sessionId = Math.random().toString(36).substring(2, 10) + Math.random().toString(36).substring(2, 10);
 
+    // SOOP 录像 / 切片 / Catch 播放与剪辑状态
+    this.isVodMode = false;
+    this.vodParts = [];
+    this.currentVodPartIndex = 0;
+    this.pendingVodSeekSec = 0;
+    this.vodComments = [];
+    this.vodTimestamps = [];
+    this.vodCommentsLoaded = false;
+    this.isClipBarOpen = false;
+    this._vodLoadToken = 0;
+    this._vodSeekingSlider = false;
+    this._fineScrubActive = false;
+    this._suppressSliderChangeUntil = 0;
+    this.vodPlaybackRate = 1.0;
+    this._vodKeyHudTimer = null;
+
     this.renderDom();
     this.subtitleEngine = new SubtitleEngine(this);
     this.danmakuEngine = new DanmakuEngine(this);
     this.superChatEngine = new SuperChatEngine(this);
+    this.vodCtrl = new VodPlaybackController(this);
     this.applyInitialPrefs(prefs);
     this.bindEvents();
 
@@ -258,76 +304,153 @@ class StreamSlot {
             </button>
           </div>
         </div>
+        <!-- 视频画面内居中按键 / 倍速轻提示 -->
+        <div class="vod-key-hud" id="vod-key-hud-${this.slotId}" style="display:none;"></div>
       </div>
 
-      <!-- 底部控制条 (追帧、时光机、历史字幕均置于此工具栏) -->
-      <div class="slot-controls">
-        <div class="controls-left">
-          <button class="ctrl-icon-btn" id="btn-playpause-${this.slotId}" title="播放/暂停">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
-          </button>
-          <button class="ctrl-icon-btn" id="btn-reload-${this.slotId}" title="刷新重连">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-          </button>
-
-          <!-- 一键追帧 -->
-          <button class="ctrl-icon-btn btn-ctrl-catchup" id="btn-ctrl-catchup-${this.slotId}" title="追帧 (右键设置)">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-            <span class="ctrl-btn-tag" id="ctrl-catchup-tag-${this.slotId}">追帧</span>
-          </button>
-
-          <!-- 实时回看 (时光机) -->
-          <button class="ctrl-icon-btn btn-ctrl-replay" id="btn-ctrl-replay-${this.slotId}" title="时光机">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 8 14"/></svg>
-            <span class="ctrl-replay-tag" id="ctrl-replay-tag-${this.slotId}">时光机</span>
-          </button>
-
-          <!-- 音量 & 200% 增益 -->
-          <div class="volume-box">
-            <button class="ctrl-icon-btn" id="btn-mute-${this.slotId}" title="静音">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
-            </button>
-            <input type="range" class="vol-slider" id="vol-slider-${this.slotId}" min="0" max="200" value="100" />
-            <span class="vol-text" id="vol-text-${this.slotId}">100%</span>
+      <!-- 统一底部控制栏（直播单行 / 录播合并热度图、剪辑条、进度条与操作按钮） -->
+      <div class="slot-controls" id="slot-controls-${this.slotId}">
+        <div class="vod-bar" id="vod-bar-${this.slotId}">
+          <div class="vod-stat-wrap" id="vod-stat-wrap-${this.slotId}">
+            <canvas class="vod-stat-canvas" id="vod-stat-canvas-${this.slotId}"></canvas>
+            <div class="vod-stat-line" id="vod-stat-line-${this.slotId}" style="display:none;"></div>
+            <div class="vod-stat-tip" id="vod-stat-tip-${this.slotId}" style="display:none;"></div>
+          </div>
+          <div class="vod-clip-bar" id="vod-clip-bar-${this.slotId}">
+            <div class="vod-clip-inputs">
+              <span class="vod-clip-field">
+                <span>起点</span>
+                <input type="text" id="vod-clip-start-${this.slotId}" placeholder="00:00:00" spellcheck="false" autocomplete="off" />
+                <button type="button" class="vod-clip-btn-sm" id="btn-vod-clip-start-now-${this.slotId}">当前</button>
+              </span>
+              <span class="vod-clip-field">
+                <span>终点</span>
+                <input type="text" id="vod-clip-end-${this.slotId}" placeholder="00:00:00" spellcheck="false" autocomplete="off" />
+                <button type="button" class="vod-clip-btn-sm" id="btn-vod-clip-end-now-${this.slotId}">当前</button>
+              </span>
+            </div>
+            <div class="vod-clip-actions">
+              <button type="button" class="btn-primary" id="btn-vod-clip-download-${this.slotId}">剪辑下载</button>
+              <button type="button" class="btn-secondary" id="btn-vod-clip-cancel-${this.slotId}">取消</button>
+            </div>
+          </div>
+          <div class="vod-seek-row">
+            <div class="vod-filmstrip-panel" id="vod-filmstrip-${this.slotId}" style="display:none;">
+              <div class="vod-filmstrip-viewport">
+                <div class="vod-filmstrip-track" id="vod-filmstrip-track-${this.slotId}"></div>
+                <div class="vod-filmstrip-needle"></div>
+              </div>
+              <div class="vod-filmstrip-meta" id="vod-filmstrip-meta-${this.slotId}">00:00:00</div>
+            </div>
+            <div class="vod-seek-track-wrap" id="vod-seek-wrap-${this.slotId}">
+              <input type="range" class="vod-seek-slider" id="vod-seek-${this.slotId}" min="0" max="100" step="1" value="0" />
+              <div class="vod-chapter-splits" id="vod-chapter-splits-${this.slotId}"></div>
+              <div class="vod-clip-markers" id="vod-clip-markers-${this.slotId}"></div>
+              <div class="vod-seek-tip" id="vod-seek-tip-${this.slotId}" style="display:none;">
+                <div class="vod-preview-thumb" id="vod-preview-thumb-${this.slotId}" style="display:none;"></div>
+                <div class="vod-preview-label" id="vod-preview-label-${this.slotId}"></div>
+              </div>
+            </div>
           </div>
         </div>
 
-        <div class="controls-right">
-          <!-- 画质选择 -->
-          <select class="quality-dropdown" id="quality-${this.slotId}" title="画质">
-            <option value="-1">原画</option>
-          </select>
-          <!-- 独立加速 CDN 选择 -->
-          <select class="cdn-dropdown" id="cdn-${this.slotId}" title="切换 CDN">
-            <option value="default">CDN: 自动</option>
-          </select>
-          <!-- 实时字幕开关 -->
-          <button class="ctrl-icon-btn btn-subs" id="btn-subs-${this.slotId}" title="字幕 (右键设置)">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-            <span class="btn-subs-tag" id="btn-subs-tag-${this.slotId}">字幕</span>
-          </button>
-          <!-- 历史字幕入口 -->
-          <button class="ctrl-icon-btn btn-ctrl-sub-history" id="btn-sub-history-${this.slotId}" title="历史字幕">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 20H5a2 2 0 01-2-2V6a2 2 0 012-2h10l6 6v10a2 2 0 01-2 2z"/><path d="M14 2v4a2 2 0 002 2h4M10 12h4M10 16h4"/></svg>
-            <span class="btn-sub-history-tag">历史字幕</span>
-          </button>
-          <!-- 录制 MP4 -->
-          <button class="ctrl-icon-btn" id="btn-record-${this.slotId}" title="录制 MP4">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><circle cx="12" cy="12" r="8"/></svg>
-            <span id="record-txt-${this.slotId}" style="margin-left:3px;font-size:10px;">MP4</span>
-          </button>
-          <!-- 截图 -->
-          <button class="ctrl-icon-btn" id="btn-snap-${this.slotId}" title="截图">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
-          </button>
-          <!-- 悬浮小窗 (画中画) -->
-          <button class="ctrl-icon-btn" id="btn-pip-${this.slotId}" title="画中画 (右键独立窗口)">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><path d="M12 9h8v8h-8z"/></svg>
-          </button>
-          <!-- 全屏 -->
-          <button class="ctrl-icon-btn" id="btn-fullscreen-${this.slotId}" title="全屏">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
-          </button>
+        <div class="slot-controls-main">
+          <div class="controls-left">
+            <button class="ctrl-icon-btn" id="btn-playpause-${this.slotId}" title="播放/暂停">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
+            </button>
+            <button class="ctrl-icon-btn" id="btn-reload-${this.slotId}" title="刷新重连">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+            </button>
+
+            <!-- 一键追帧 -->
+            <button class="ctrl-icon-btn btn-ctrl-catchup" id="btn-ctrl-catchup-${this.slotId}" title="追帧 (右键设置)">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              <span class="ctrl-btn-tag" id="ctrl-catchup-tag-${this.slotId}">追帧</span>
+            </button>
+
+            <!-- 实时回看 (时光机) -->
+            <button class="ctrl-icon-btn btn-ctrl-replay" id="btn-ctrl-replay-${this.slotId}" title="时光机">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 8 14"/></svg>
+              <span class="ctrl-replay-tag" id="ctrl-replay-tag-${this.slotId}">时光机</span>
+            </button>
+
+            <!-- 音量 & 200% 增益 -->
+            <div class="volume-box">
+              <button class="ctrl-icon-btn" id="btn-mute-${this.slotId}" title="静音">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+              </button>
+              <input type="range" class="vol-slider" id="vol-slider-${this.slotId}" min="0" max="200" value="100" />
+              <span class="vol-text" id="vol-text-${this.slotId}">100%</span>
+            </div>
+
+            <!-- 录播全局时长（点击原地输入跳转）、章节与真实时间 -->
+            <span class="vod-time-text" id="vod-time-${this.slotId}" title="点击输入时间戳跳转" style="display:none;">00:00:00 / 00:00:00</span>
+            <input type="text" class="vod-time-input" id="vod-time-input-${this.slotId}" placeholder="00:00:00" spellcheck="false" autocomplete="off" style="display:none;" />
+            <div class="vod-parts-wrap" id="vod-parts-${this.slotId}"></div>
+            <span class="vod-wall-time" id="vod-wall-time-${this.slotId}" style="display:none;"></span>
+            <button type="button" class="btn-vod-origin" id="btn-vod-origin-${this.slotId}" style="display:none;"></button>
+          </div>
+
+          <div class="controls-right">
+            <!-- 录播倍速 -->
+            <button type="button" class="ctrl-icon-btn btn-vod-speed" id="btn-vod-speed-${this.slotId}" title="播放倍速" style="display:none;">1.0x</button>
+            <!-- 画质选择 -->
+            <select class="quality-dropdown" id="quality-${this.slotId}" title="画质">
+              <option value="-1">原画</option>
+            </select>
+            <!-- 独立加速 CDN 选择 -->
+            <select class="cdn-dropdown" id="cdn-${this.slotId}" title="切换 CDN">
+              <option value="default">CDN: 自动</option>
+            </select>
+            <!-- 实时字幕开关 -->
+            <button class="ctrl-icon-btn btn-subs" id="btn-subs-${this.slotId}" title="字幕 (右键设置)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <span class="btn-subs-tag" id="btn-subs-tag-${this.slotId}">字幕</span>
+            </button>
+            <!-- 历史字幕入口 -->
+            <button class="ctrl-icon-btn btn-ctrl-sub-history" id="btn-sub-history-${this.slotId}" title="历史字幕">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 20H5a2 2 0 01-2-2V6a2 2 0 012-2h10l6 6v10a2 2 0 01-2 2z"/><path d="M14 2v4a2 2 0 002 2h4M10 12h4M10 16h4"/></svg>
+              <span class="btn-sub-history-tag">历史字幕</span>
+            </button>
+            <!-- 录制 MP4 -->
+            <button class="ctrl-icon-btn" id="btn-record-${this.slotId}" title="录制 MP4">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><circle cx="12" cy="12" r="8"/></svg>
+              <span id="record-txt-${this.slotId}" style="margin-left:3px;font-size:10px;">MP4</span>
+            </button>
+            <!-- SOOP 从头全量下载 -->
+            <button class="ctrl-icon-btn btn-ctrl-archive-dl" id="btn-archive-dl-${this.slotId}" title="从头下载" style="display:none;">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
+              <span class="ctrl-archive-dl-tag">下载</span>
+            </button>
+            <!-- SOOP 录播热度曲线 -->
+            <button class="ctrl-icon-btn btn-ctrl-vod-stat" id="btn-vod-stat-${this.slotId}" title="热度曲线" style="display:none;">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+              <span class="ctrl-vod-stat-tag" id="ctrl-vod-stat-tag-${this.slotId}">热度</span>
+            </button>
+            <!-- SOOP 录播导览面板 -->
+            <button class="ctrl-icon-btn btn-ctrl-vod-tl" id="btn-vod-tl-${this.slotId}" title="导览" style="display:none;">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+              <span class="ctrl-vod-tl-tag">导览</span>
+            </button>
+            <!-- SOOP 录像区间剪辑 -->
+            <button class="ctrl-icon-btn btn-ctrl-vod-clip" id="btn-vod-clip-${this.slotId}" title="剪辑" style="display:none;">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>
+              <span class="ctrl-vod-clip-tag">剪辑</span>
+            </button>
+            <!-- 截图 -->
+            <button class="ctrl-icon-btn" id="btn-snap-${this.slotId}" title="截图">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+            </button>
+            <!-- 悬浮小窗 (画中画) -->
+            <button class="ctrl-icon-btn" id="btn-pip-${this.slotId}" title="画中画 (右键独立窗口)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><path d="M12 9h8v8h-8z"/></svg>
+            </button>
+            <!-- 全屏 -->
+            <button class="ctrl-icon-btn" id="btn-fullscreen-${this.slotId}" title="全屏">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+            </button>
+          </div>
         </div>
       </div>
     `;
@@ -353,6 +476,41 @@ class StreamSlot {
     this.btnSubHistory = slotEl.querySelector(`#btn-sub-history-${this.slotId}`);
     this.btnRecord = slotEl.querySelector(`#btn-record-${this.slotId}`);
     this.recordTxt = slotEl.querySelector(`#record-txt-${this.slotId}`);
+    this.btnArchiveDl = slotEl.querySelector(`#btn-archive-dl-${this.slotId}`);
+    this.slotControls = slotEl.querySelector(`#slot-controls-${this.slotId}`);
+    this.btnVodStat = slotEl.querySelector(`#btn-vod-stat-${this.slotId}`);
+    this.ctrlVodStatTag = slotEl.querySelector(`#ctrl-vod-stat-tag-${this.slotId}`);
+    this.btnVodTl = slotEl.querySelector(`#btn-vod-tl-${this.slotId}`);
+    this.btnVodClip = slotEl.querySelector(`#btn-vod-clip-${this.slotId}`);
+    this.btnVodSpeed = slotEl.querySelector(`#btn-vod-speed-${this.slotId}`);
+    this.vodKeyHud = slotEl.querySelector(`#vod-key-hud-${this.slotId}`);
+    this.vodBar = slotEl.querySelector(`#vod-bar-${this.slotId}`);
+    this.vodStatWrap = slotEl.querySelector(`#vod-stat-wrap-${this.slotId}`);
+    this.vodStatCanvas = slotEl.querySelector(`#vod-stat-canvas-${this.slotId}`);
+    this.vodStatLine = slotEl.querySelector(`#vod-stat-line-${this.slotId}`);
+    this.vodStatTip = slotEl.querySelector(`#vod-stat-tip-${this.slotId}`);
+    this.vodClipBar = slotEl.querySelector(`#vod-clip-bar-${this.slotId}`);
+    this.vodClipStartInput = slotEl.querySelector(`#vod-clip-start-${this.slotId}`);
+    this.vodClipEndInput = slotEl.querySelector(`#vod-clip-end-${this.slotId}`);
+    this.btnVodClipStartNow = slotEl.querySelector(`#btn-vod-clip-start-now-${this.slotId}`);
+    this.btnVodClipEndNow = slotEl.querySelector(`#btn-vod-clip-end-now-${this.slotId}`);
+    this.btnVodClipDownload = slotEl.querySelector(`#btn-vod-clip-download-${this.slotId}`);
+    this.btnVodClipCancel = slotEl.querySelector(`#btn-vod-clip-cancel-${this.slotId}`);
+    this.vodFilmstrip = slotEl.querySelector(`#vod-filmstrip-${this.slotId}`);
+    this.vodFilmstripTrack = slotEl.querySelector(`#vod-filmstrip-track-${this.slotId}`);
+    this.vodFilmstripMeta = slotEl.querySelector(`#vod-filmstrip-meta-${this.slotId}`);
+    this.vodSeekWrap = slotEl.querySelector(`#vod-seek-wrap-${this.slotId}`);
+    this.vodSeekSlider = slotEl.querySelector(`#vod-seek-${this.slotId}`);
+    this.vodChapterSplits = slotEl.querySelector(`#vod-chapter-splits-${this.slotId}`);
+    this.vodClipMarkers = slotEl.querySelector(`#vod-clip-markers-${this.slotId}`);
+    this.vodSeekTip = slotEl.querySelector(`#vod-seek-tip-${this.slotId}`);
+    this.vodPreviewThumb = slotEl.querySelector(`#vod-preview-thumb-${this.slotId}`);
+    this.vodPreviewLabel = slotEl.querySelector(`#vod-preview-label-${this.slotId}`);
+    this.vodTimeText = slotEl.querySelector(`#vod-time-${this.slotId}`);
+    this.vodTimeInput = slotEl.querySelector(`#vod-time-input-${this.slotId}`);
+    this.vodPartsWrap = slotEl.querySelector(`#vod-parts-${this.slotId}`);
+    this.vodWallTimeText = slotEl.querySelector(`#vod-wall-time-${this.slotId}`);
+    this.btnVodOrigin = slotEl.querySelector(`#btn-vod-origin-${this.slotId}`);
     this.videoContainer = slotEl.querySelector('.video-container');
     this.btnPip = slotEl.querySelector(`#btn-pip-${this.slotId}`);
     this.guideComic = slotEl.querySelector(`#guide-comic-${this.slotId}`);
@@ -382,7 +540,7 @@ class StreamSlot {
         this.video.pause();
         btnPlayPause.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>`;
         this.isUserPaused = true;
-        if (this.hls) {
+        if (this.hls && !this.isVodMode) {
           this.hls.config.maxBufferLength = 600;
           this.hls.config.maxMaxBufferLength = 600;
           this.hls.config.liveMaxLatencyDuration = 600;
@@ -407,9 +565,28 @@ class StreamSlot {
     // 刷新
     this.dom.querySelector(`#btn-reload-${this.slotId}`).addEventListener('click', () => {
       if (this.currentStreamData) {
-        this.loadStream(this.currentStreamData);
+        if (this.isVodMode) {
+          this.loadStream({
+            ...this.currentStreamData,
+            streamUrl: '',
+            seekSeconds: Math.floor(this.getGlobalVodTime())
+          });
+        } else {
+          this.loadStream(this.currentStreamData);
+        }
       }
     });
+
+    // 同步播放/暂停按钮状态
+    const syncPlayPauseIcon = () => {
+      if (this.video.paused) {
+        btnPlayPause.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>`;
+      } else {
+        btnPlayPause.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>`;
+      }
+    };
+    this.video.addEventListener('play', syncPlayPauseIcon);
+    this.video.addEventListener('pause', syncPlayPauseIcon);
 
     // 音量与静音
     const volSlider = this.dom.querySelector(`#vol-slider-${this.slotId}`);
@@ -435,11 +612,7 @@ class StreamSlot {
     }
 
     btnMute.addEventListener('click', () => {
-      if (this.video.muted) {
-        this.setVolume(100);
-      } else {
-        this.setVolume(0);
-      }
+      this.toggleMute();
     });
 
     // 点击延迟标签开启 2.0x 追帧，右键设置安全延迟距离
@@ -546,7 +719,7 @@ class StreamSlot {
       }, 150);
     });
 
-    // 回看播放时，自动跟随更新滑动条当前进度 (当正在拖拽或正在 seek 跳转时忽略 timeupdate，避免滑动条弹跳)
+    // 回看与 VOD 播放时，自动跟随更新进度条
     this.video.addEventListener('timeupdate', () => {
       if (this.isCatchReplayMode && !isDraggingSlider && !this.video?.seeking) {
         const cur = this.video.currentTime || 0;
@@ -554,13 +727,322 @@ class StreamSlot {
         const maxPos = this.replayWindowEnd || parseFloat(this.replaySlider.max) || 600;
         const diff = Math.max(0, Math.round(maxPos - cur));
         this.replayTime.textContent = diff <= 3 ? '实时边缘' : `-${this.formatTime(diff)}`;
+      } else if (this.isVodMode && !this._vodSeekingSlider && !this.video?.seeking) {
+        this.updateVodProgressUI();
       }
     });
+
+    this.video.addEventListener('loadedmetadata', () => {
+      if (!this.isVodMode) return;
+      if (this.pendingVodSeekSec > 0) {
+        const target = this.pendingVodSeekSec;
+        this.pendingVodSeekSec = 0;
+        const dur = Number.isFinite(this.video.duration) ? this.video.duration : 0;
+        this.video.currentTime = dur > 0 ? Math.min(target, Math.max(0, dur - 0.5)) : target;
+      }
+      if (this.vodPlaybackRate && this.vodPlaybackRate !== 1.0) {
+        this.video.playbackRate = this.vodPlaybackRate;
+      }
+      this.updateVodProgressUI();
+      this.renderVodMetaRow();
+      this.vodCtrl?.renderStatGraphCanvas();
+      this.vodCtrl?.renderClipMarkers();
+    });
+
+    this.video.addEventListener('ended', () => {
+      if (!this.isVodMode) return;
+      if (this.currentVodPartIndex + 1 < this.vodParts.length) {
+        this.loadVodPart(this.currentVodPartIndex + 1, 0);
+      }
+    });
+
+    if (this.vodSeekSlider) {
+      let vodDragTimer = null;
+      let fineDragState = null;
+
+      const endVodDrag = () => {
+        if (vodDragTimer) clearTimeout(vodDragTimer);
+        vodDragTimer = setTimeout(() => {
+          this._vodSeekingSlider = false;
+          vodDragTimer = null;
+        }, 150);
+      };
+
+      const onFineMove = (ev) => {
+        if (!fineDragState) return;
+        const total = this.getTotalVodDuration();
+        if (total <= 0) return;
+        const seekRect = this.vodSeekWrap?.getBoundingClientRect();
+        const pullUpPx = fineDragState.startY - ev.clientY;
+
+        if (!fineDragState.fineMode && pullUpPx >= 26) {
+          fineDragState.fineMode = true;
+          this._fineScrubActive = true;
+          fineDragState.anchorX = ev.clientX;
+          fineDragState.anchorSec = parseFloat(this.vodSeekSlider.value) || fineDragState.startSec;
+          fineDragState.targetSec = fineDragState.anchorSec;
+          if (this.vodSeekTip) this.vodSeekTip.style.display = 'none';
+          this.slotControls?.classList.add('vod-pinned');
+          this.renderVodFineFilmstrip(fineDragState.targetSec);
+        } else if (fineDragState.fineMode && seekRect && ev.clientY > seekRect.bottom + 14) {
+          // Pulled back down below seek track -> return to normal coarse scrub
+          fineDragState.fineMode = false;
+          this._fineScrubActive = false;
+          this.hideVodFineFilmstrip();
+        }
+
+        if (fineDragState.fineMode) {
+          const secPerPx = total <= 180 ? 0.15 : 0.25;
+          const nextSec = Math.max(0, Math.min(total, fineDragState.anchorSec + (ev.clientX - fineDragState.anchorX) * secPerPx));
+          fineDragState.targetSec = nextSec;
+          this.vodSeekSlider.value = String(Math.floor(nextSec));
+          if (this.vodTimeText) {
+            this.vodTimeText.textContent = `${formatVodTime(nextSec)} / ${formatVodTime(total)}`;
+          }
+          this.renderVodFineFilmstrip(nextSec);
+        }
+      };
+
+      const onFineUp = () => {
+        window.removeEventListener('mousemove', onFineMove);
+        window.removeEventListener('mouseup', onFineUp);
+        const st = fineDragState;
+        fineDragState = null;
+        if (st?.fineMode) {
+          this._fineScrubActive = false;
+          this._suppressSliderChangeUntil = Date.now() + 250;
+          this.hideVodFineFilmstrip();
+          this.seekToGlobalVodTime(st.targetSec);
+        }
+        endVodDrag();
+      };
+
+      const startVodDrag = (e) => {
+        if (e?.type === 'mousedown' && e.button !== 0) return;
+        this._vodSeekingSlider = true;
+        if (vodDragTimer) {
+          clearTimeout(vodDragTimer);
+          vodDragTimer = null;
+        }
+        if (e?.type === 'mousedown') {
+          window.removeEventListener('mousemove', onFineMove);
+          window.removeEventListener('mouseup', onFineUp);
+          fineDragState = {
+            startY: e.clientY,
+            startSec: parseFloat(this.vodSeekSlider.value) || this.getGlobalVodTime(),
+            fineMode: false,
+            anchorX: e.clientX,
+            anchorSec: 0,
+            targetSec: 0
+          };
+          window.addEventListener('mousemove', onFineMove);
+          window.addEventListener('mouseup', onFineUp);
+        }
+      };
+
+      this._cleanupFineDrag = () => {
+        window.removeEventListener('mousemove', onFineMove);
+        window.removeEventListener('mouseup', onFineUp);
+        if (vodDragTimer) {
+          clearTimeout(vodDragTimer);
+          vodDragTimer = null;
+        }
+        fineDragState = null;
+        this._fineScrubActive = false;
+        this._vodSeekingSlider = false;
+      };
+
+      this.vodSeekSlider.addEventListener('mousedown', startVodDrag);
+      this.vodSeekSlider.addEventListener('touchstart', startVodDrag, { passive: true });
+      this.vodSeekSlider.addEventListener('input', (e) => {
+        if (this._fineScrubActive) {
+          if (fineDragState) this.vodSeekSlider.value = String(Math.floor(fineDragState.targetSec));
+          return;
+        }
+        const globalSec = parseFloat(e.target.value) || 0;
+        const total = this.getTotalVodDuration();
+        if (this.vodTimeText) {
+          this.vodTimeText.textContent = `${formatVodTime(globalSec)} / ${formatVodTime(total)}`;
+        }
+      });
+      this.vodSeekSlider.addEventListener('change', (e) => {
+        if (this._fineScrubActive || Date.now() < this._suppressSliderChangeUntil) {
+          endVodDrag();
+          return;
+        }
+        const globalSec = parseFloat(e.target.value);
+        if (!isNaN(globalSec)) {
+          this.seekToGlobalVodTime(globalSec);
+        }
+        endVodDrag();
+      });
+      this.vodSeekSlider.addEventListener('touchend', endVodDrag);
+
+      if (this.vodSeekWrap && this.vodSeekTip) {
+        this.vodSeekWrap.addEventListener('mousemove', (e) => {
+          if (this._fineScrubActive) {
+            this.vodSeekTip.style.display = 'none';
+            return;
+          }
+          const total = this.getTotalVodDuration();
+          if (total <= 0) return;
+          const rect = this.vodSeekWrap.getBoundingClientRect();
+          if (rect.width <= 0) return;
+          const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+          const sec = Math.floor(ratio * total);
+          this.updateVodHoverPreview(sec, e.clientX, rect);
+        });
+        this.vodSeekWrap.addEventListener('mouseleave', () => {
+          this.vodSeekTip.style.display = 'none';
+        });
+      }
+    }
+
+    // 点击全局时间戳原地输入并回车跳转
+    if (this.vodTimeText && this.vodTimeInput) {
+      const exitTimeEdit = () => {
+        this.vodTimeInput.style.display = 'none';
+        if (this.isVodMode) this.vodTimeText.style.display = 'inline-block';
+      };
+      this.vodTimeText.addEventListener('click', (e) => {
+        if (!this.isVodMode) return;
+        e.stopPropagation();
+        this.vodTimeText.style.display = 'none';
+        this.vodTimeInput.value = formatVodTime(this.getGlobalVodTime());
+        this.vodTimeInput.style.display = 'inline-block';
+        this.vodTimeInput.focus();
+        this.vodTimeInput.select();
+      });
+      this.vodTimeInput.addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const sec = parseTimeInput(this.vodTimeInput.value);
+          if (sec === null) {
+            this.showToast('请输入有效时间 (如 01:22:30)');
+            return;
+          }
+          const total = this.getTotalVodDuration();
+          const clamped = total > 0 ? Math.min(total, sec) : sec;
+          exitTimeEdit();
+          this.seekToGlobalVodTime(clamped);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          exitTimeEdit();
+        }
+      });
+      this.vodTimeInput.addEventListener('blur', exitTimeEdit);
+    }
+
+    if (this.btnVodSpeed) {
+      this.btnVodSpeed.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.showVodSpeedMenu(e.clientX, e.clientY);
+      });
+    }
+
+    if (this.btnVodStat) {
+      this.btnVodStat.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.showVodStatMenu(e.clientX, e.clientY);
+      });
+    }
+
+    if (this.vodStatWrap) {
+      this.vodStatWrap.addEventListener('mousemove', (e) => {
+        this.vodCtrl?.handleStatGraphPointer(e.clientX, false);
+      });
+      this.vodStatWrap.addEventListener('mouseleave', () => {
+        if (this.vodStatTip) this.vodStatTip.style.display = 'none';
+        if (this.vodStatLine) this.vodStatLine.style.display = 'none';
+      });
+      this.vodStatWrap.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.vodCtrl?.handleStatGraphPointer(e.clientX, true);
+      });
+    }
+
+    if (this.vodClipMarkers) {
+      this.vodClipMarkers.addEventListener('click', (e) => {
+        const dot = e.target?.closest?.('.vod-clip-marker');
+        if (!dot) return;
+        e.stopPropagation();
+        const sec = parseFloat(dot.dataset.sec);
+        if (!isNaN(sec)) this.seekToGlobalVodTime(sec);
+      });
+    }
+
+    if (this.btnVodTl) {
+      this.btnVodTl.addEventListener('click', () => {
+        window.__KRSTREAM_APP__?.toggleVodTimelinePanel(this);
+      });
+    }
+
+    if (this.btnVodClip) {
+      this.btnVodClip.addEventListener('click', () => {
+        this.toggleVodClipBar();
+      });
+    }
+
+    if (this.btnVodClipStartNow) {
+      this.btnVodClipStartNow.addEventListener('click', () => {
+        if (this.vodClipStartInput) {
+          this.vodClipStartInput.value = formatVodTime(this.getGlobalVodTime());
+        }
+      });
+    }
+
+    if (this.btnVodClipEndNow) {
+      this.btnVodClipEndNow.addEventListener('click', () => {
+        if (this.vodClipEndInput) {
+          this.vodClipEndInput.value = formatVodTime(this.getGlobalVodTime());
+        }
+      });
+    }
+
+    if (this.btnVodClipDownload) {
+      this.btnVodClipDownload.addEventListener('click', () => {
+        this.startVodRangeClipDownload();
+      });
+    }
+
+    if (this.btnVodClipCancel) {
+      this.btnVodClipCancel.addEventListener('click', () => {
+        this.closeVodClipBar();
+      });
+    }
+
+    if (this.btnVodOrigin) {
+      this.btnVodOrigin.addEventListener('click', () => {
+        this.jumpToOriginalVod();
+      });
+    }
+
+    if (this.vodPartsWrap) {
+      this.vodPartsWrap.addEventListener('click', (e) => {
+        const btn = e.target?.closest?.('.vod-part-btn');
+        if (!btn) return;
+        const idx = parseInt(btn.dataset.partIdx, 10);
+        if (!isNaN(idx) && idx !== this.currentVodPartIndex) {
+          this.loadVodPart(idx, 0);
+        }
+      });
+    }
 
     // 录制 MP4
     this.btnRecord.addEventListener('click', () => {
       this.toggleRecordingMp4();
     });
+
+    if (this.btnArchiveDl) {
+      this.btnArchiveDl.addEventListener('click', () => {
+        if (this.isVodMode) {
+          this.downloadCurrentVodFull();
+        } else {
+          window.__KRSTREAM_APP__?.startSoopArchiveDownloadFromSlot(this);
+        }
+      });
+    }
 
     // 截图
     this.dom.querySelector(`#btn-snap-${this.slotId}`).addEventListener('click', () => {
@@ -657,15 +1139,24 @@ class StreamSlot {
       }
     });
 
-    // 视频容器与画面区域右键呼出专业调试信息 (Stats for Nerds / Debug Info - 类似 YouTube / Chzzk)
+    // 视频容器与画面区域右键呼出快捷菜单（截图并复制、保存截图、SOOP 从头下载、统计信息）
     if (this.videoContainer) {
       this.videoContainer.addEventListener('contextmenu', (e) => {
-        if (e.target.closest('.slot-controls') || e.target.closest('.slot-header') || e.target.closest('.catch-replay-bar') || e.target.closest('.slot-debug-card')) {
+        if (
+          !this.currentStreamData ||
+          e.target.closest('.slot-controls') ||
+          e.target.closest('.slot-header') ||
+          e.target.closest('.catch-replay-bar') ||
+          e.target.closest('.vod-bar') ||
+          e.target.closest('.vod-clip-bar') ||
+          e.target.closest('.slot-debug-card') ||
+          e.target.closest('.slot-guide-comic')
+        ) {
           return;
         }
         e.preventDefault();
         e.stopPropagation();
-        this.toggleDebugInfo();
+        this.showVideoContextMenu(e.clientX, e.clientY);
       });
     }
 
@@ -718,6 +1209,7 @@ class StreamSlot {
   }
 
   changeCdn(newCdnKey) {
+    if (this.isVodMode) return;
     this.selectedCdn = newCdnKey;
     const platform = this.currentStreamData?.platform;
     let rawUrl = this.currentStreamData?.originalStreamUrl || this.currentStreamData?.streamUrl;
@@ -967,7 +1459,38 @@ class StreamSlot {
     this.manager.saveState();
   }
 
+  setAudioSyncProtection(enabled) {
+    this.isAudioSynced = Boolean(enabled);
+    this._applyHlsSyncProtection();
+  }
+
+  _applyHlsSyncProtection() {
+    const sc = this.hls?.streamController;
+    if (!sc) return;
+    if (this.isAudioSynced) {
+      if (!this._origSynchronizeToLiveEdge && typeof sc.synchronizeToLiveEdge === 'function') {
+        this._origSynchronizeToLiveEdge = sc.synchronizeToLiveEdge.bind(sc);
+      }
+      // Prevent hls.js from yanking intentionally delayed live sync slots back to the live edge
+      sc.synchronizeToLiveEdge = () => {};
+      if (this.hls.config) {
+        this.hls.config.maxBufferLength = Math.max(this.hls.config.maxBufferLength || 30, 60);
+        this.hls.config.maxMaxBufferLength = Math.max(this.hls.config.maxMaxBufferLength || 600, 600);
+        this.hls.config.backBufferLength = Math.max(this.hls.config.backBufferLength || 600, 600);
+      }
+    } else if (this._origSynchronizeToLiveEdge && !this.isCatchReplayMode) {
+      sc.synchronizeToLiveEdge = this._origSynchronizeToLiveEdge;
+      this._origSynchronizeToLiveEdge = null;
+    }
+  }
+
   initAudio() {
+    if (this._audioBus) return;
+    const syncMgr = window.__KRSTREAM_APP__?.multiSyncManager;
+    if (syncMgr) {
+      const bus = syncMgr.attachSlot(this);
+      if (bus) return;
+    }
     if (!this.audioCtx) {
       try {
         const AudioContext = window.AudioContext || window.webkitAudioContext;
@@ -982,12 +1505,39 @@ class StreamSlot {
     }
   }
 
+  isMuted() {
+    if (this._audioBus) {
+      return this.volumePercent === 0;
+    }
+    return Boolean(this.video?.muted || this.volumePercent === 0);
+  }
+
+  toggleMute() {
+    if (this.isMuted()) {
+      this.setVolume(this._lastNonZeroVolume || 100);
+    } else {
+      this.setVolume(0);
+    }
+  }
+
   setVolume(val) {
     const volumePercent = Math.max(0, Math.min(200, isNaN(parseInt(val, 10)) ? 100 : parseInt(val, 10)));
+    this.volumePercent = volumePercent;
+    if (volumePercent > 0) {
+      this._lastNonZeroVolume = volumePercent;
+    }
     const elText = this.dom?.querySelector(`#vol-text-${this.slotId}`);
     const elSlider = this.dom?.querySelector(`#vol-slider-${this.slotId}`);
     if (elText) elText.textContent = `${volumePercent}%`;
     if (elSlider) elSlider.value = volumePercent;
+
+    if (this._audioBus) {
+      this.video.muted = false;
+      this.video.volume = 1.0;
+      window.__KRSTREAM_APP__?.multiSyncManager?.ensureAudioContext();
+      window.__KRSTREAM_APP__?.multiSyncManager?.setSlotUserVolume(this.slotId, volumePercent);
+      return;
+    }
 
     if (volumePercent === 0) {
       this.video.muted = true;
@@ -999,6 +1549,10 @@ class StreamSlot {
       } else {
         this.video.volume = 1.0;
         this.initAudio();
+        if (this._audioBus) {
+          window.__KRSTREAM_APP__?.multiSyncManager?.setSlotUserVolume(this.slotId, volumePercent);
+          return;
+        }
         if (this.audioCtx && this.audioCtx.state === 'suspended') {
           this.audioCtx.resume();
         }
@@ -1073,19 +1627,23 @@ class StreamSlot {
       this.streamStartTime = Date.now() - streamData.btime * 1000;
     }
 
-    this.showLoading(`正在连接 ${streamer || channelId} 直播源...`);
+    this.showLoading(streamData.isVod ? `正在载入 ${streamer || channelId} 录像...` : `正在连接 ${streamer || channelId} 直播源...`);
     this.labelStreamer.textContent = streamer || channelId || '未知主播';
 
     if (!streamUrl) {
       try {
-        const resolveInput = `${platform === 'cime' ? 'https://ci.me/@' : platform === 'chzzk' ? 'https://chzzk.naver.com/live/' : 'https://play.sooplive.com/'}${channelId}`;
-        const resolveOptions = {
-          broadNo: streamData.broadNo || streamData.bno,
-          cdnPreference: this.selectedCdn,
-          password: streamData.password || ''
-        };
+        const resolveInput = streamData.isVod && streamData.titleNo
+          ? `https://vod.sooplive.com/player/${encodeURIComponent(streamData.titleNo)}${streamData.vodType === 'CATCHSTORY' ? '/catchstory' : streamData.vodType === 'CATCH' ? '/catch' : ''}`
+          : `${platform === 'cime' ? 'https://ci.me/@' : platform === 'chzzk' ? 'https://chzzk.naver.com/live/' : 'https://play.sooplive.com/'}${channelId}`;
+        const resolveOptions = streamData.isVod
+          ? { seekSeconds: streamData.seekSeconds || 0 }
+          : {
+              broadNo: streamData.broadNo || streamData.bno,
+              cdnPreference: this.selectedCdn,
+              password: streamData.password || ''
+            };
         const app = this.manager?.app || window.__KRSTREAM_APP__;
-        const res = app?.resolveStreamWithPassword
+        const res = (!streamData.isVod && app?.resolveStreamWithPassword)
           ? await app.resolveStreamWithPassword(resolveInput, resolveOptions, streamData)
           : await chrome.runtime.sendMessage({
               action: 'RESOLVE_STREAM',
@@ -1109,6 +1667,9 @@ class StreamSlot {
         if (res && res.success && res.data?.streamUrl) {
           streamUrl = res.data.streamUrl;
           this.currentStreamData = { ...this.currentStreamData, ...res.data };
+          if (res.data.streamer && this.labelStreamer) {
+            this.labelStreamer.textContent = res.data.streamer;
+          }
           const resolvedOpen = res.data.openTime || res.data.openDate;
           if (resolvedOpen) {
             if (typeof resolvedOpen === 'number') {
@@ -1123,7 +1684,7 @@ class StreamSlot {
             this.streamStartTime = Date.now() - res.data.btime * 1000;
           }
         } else {
-          this.showLoading(`获取直播流失败: ${res?.data?.message || res?.error || '主播可能未开播'}`);
+          this.showLoading(`${streamData.isVod ? '获取录像失败' : '获取直播流失败'}: ${res?.data?.message || res?.error || (streamData.isVod ? '录像不可用' : '主播可能未开播')}`);
           return;
         }
       } catch (e) {
@@ -1131,6 +1692,13 @@ class StreamSlot {
         return;
       }
     }
+
+    if (this.currentStreamData?.isVod) {
+      this.enterVodPlayback();
+      return;
+    }
+
+    this.applyVodModeUI(false);
 
     this.isCatchReplayMode = false;
     this.hasInitialLiveSynced = false;
@@ -1159,6 +1727,9 @@ class StreamSlot {
       this.btnCtrlReplay.classList.remove('active');
       this.btnCtrlReplay.title = platform === 'soop' ? '开启实时回看 (SOOP Catch 归档回看)' : '开启实时回看 (Chzzk 10分钟时光机)';
       if (this.ctrlReplayTag) this.ctrlReplayTag.textContent = platform === 'soop' ? '回看' : '时光机';
+    }
+    if (this.btnArchiveDl) {
+      this.btnArchiveDl.style.display = this.isSoopArchiveSupported() ? 'inline-flex' : 'none';
     }
 
     // 根据选定的 CDN 适配最终播放流
@@ -1273,6 +1844,7 @@ class StreamSlot {
       this.startHlsPlay(streamUrl);
     }
     this.startClockSync();
+    window.__KRSTREAM_APP__?.multiSyncManager?.onSlotStreamChanged(this);
     this.manager.saveState();
   }
 
@@ -1282,15 +1854,16 @@ class StreamSlot {
       this.hls = null;
     }
 
-    const isReplay = options.isReplay !== undefined ? options.isReplay : this.isCatchReplayMode;
+    const isVod = Boolean(options.isVod);
+    const isReplay = isVod ? false : (options.isReplay !== undefined ? options.isReplay : this.isCatchReplayMode);
     const isCimeUhd = Boolean(options.isCimeUhd);
     const withCredentials = Boolean(options.withCredentials);
 
     if (Hls.isSupported()) {
       const hlsConfig = {
         enableWorker: true,
-        lowLatencyMode: !isReplay && !isCimeUhd,
-        backBufferLength: isReplay ? 1200 : 600, // 回看模式允许 20 分钟历史缓存
+        lowLatencyMode: !isVod && !isReplay && !isCimeUhd,
+        backBufferLength: isVod ? 120 : (isReplay ? 1200 : 600), // 回看模式允许 20 分钟历史缓存
         maxBufferLength: isReplay ? 60 : 30,
         maxMaxBufferLength: 600, // 暂停时支持扩展至 600 秒
         maxBufferSize: 60 * 1000 * 1000,
@@ -1306,15 +1879,41 @@ class StreamSlot {
           xhr.withCredentials = withCredentials;
         }
       };
-      if (isCimeUhd && !isReplay) {
+      if (isVod) {
+        hlsConfig.liveSyncDuration = undefined;
+        hlsConfig.liveMaxLatencyDuration = undefined;
+        hlsConfig.liveSyncDurationCount = undefined;
+        hlsConfig.liveMaxLatencyDurationCount = undefined;
+        hlsConfig.liveDurationInfinity = false;
+        if (typeof options.startPosition === 'number' && options.startPosition > 0) {
+          hlsConfig.startPosition = options.startPosition;
+        }
+        // Chzzk VOD/Clip Akamai HLS requires inheriting `__gda__` auth token on relative child playlists and `.ts` segments
+        if (String(url || '').includes('__gda__=') && Hls.DefaultConfig?.loader) {
+          const BaseLoader = Hls.DefaultConfig.loader;
+          const authSourceUrl = url;
+          class SignedQueryHlsLoader extends BaseLoader {
+            load(context, config, callbacks) {
+              if (context?.url) {
+                context.url = appendAuthQueryIfMissing(context.url, authSourceUrl);
+              }
+              return super.load(context, config, callbacks);
+            }
+          }
+          hlsConfig.loader = SignedQueryHlsLoader;
+        }
+      } else if (isCimeUhd && !isReplay) {
         hlsConfig.liveSyncDuration = 2.6;
       }
 
       try {
         this.hls = new Hls(hlsConfig);
+        this._origSynchronizeToLiveEdge = null;
         // 回看模式下彻底禁用 Hls.js 的 synchronizeToLiveEdge，切断内部因延迟或 readyState 检测向直播边缘强制跳转
         if (isReplay && this.hls.streamController) {
           this.hls.streamController.synchronizeToLiveEdge = () => {};
+        } else if (this.isAudioSynced) {
+          this._applyHlsSyncProtection();
         }
       } catch (e) {
         console.error(`[KRStream] 初始化 Hls 实例失败:`, e);
@@ -1328,8 +1927,12 @@ class StreamSlot {
       this.hls.on(Hls.Events.MANIFEST_PARSED, (event, data) => {
         this.hideLoading();
         this.populateQualities(data.levels);
-        if (options.startPosition !== undefined) {
+        if (typeof options.startPosition === 'number' && options.startPosition >= 0) {
           this.video.currentTime = options.startPosition;
+          if (isVod) this.pendingVodSeekSec = 0;
+        }
+        if (isVod && this.vodPlaybackRate && this.vodPlaybackRate !== 1.0) {
+          this.video.playbackRate = this.vodPlaybackRate;
         }
         const playPromise = this.video.play();
         if (playPromise !== undefined) {
@@ -1362,7 +1965,7 @@ class StreamSlot {
               this.video.currentTime = start;
             }
           }
-        } else if (!isReplay && data.details && !this.hasInitialLiveSynced) {
+        } else if (!isVod && !isReplay && data.details && !this.hasInitialLiveSynced) {
           const livePos = this.hls.liveSyncPosition;
           if (typeof livePos === 'number' && livePos > 0) {
             this.video.currentTime = livePos;
@@ -1414,12 +2017,12 @@ class StreamSlot {
           }
         }
 
-        // 最高画质分片加载异常或超时，自动平滑降级至 Auto (Chzzk) 或高清 (SOOP)
+        // 最高画质分片加载异常或超时，自动平滑降级至 Auto (Chzzk/VOD) 或高清 (SOOP 直播)
         if (this.isForcedHighestQuality && this.hls) {
           if (data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR || 
               data.details === Hls.ErrorDetails.FRAG_LOAD_TIMEOUT_ERROR ||
               (data.fatal && data.type === Hls.ErrorTypes.NETWORK_ERROR)) {
-            if (this.currentStreamData?.platform === 'soop') {
+            if (this.currentStreamData?.platform === 'soop' && !this.isVodMode) {
               if (this.selectedSoopQuality === 'original') {
                 const fallbackQ = this.currentStreamData?.is1440p ? 'hd8k' : 'hd';
                 const fallbackLabel = fallbackQ === 'hd8k' ? '1080p 高清' : '720p 高清';
@@ -1467,11 +2070,12 @@ class StreamSlot {
               break;
           }
         } else if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR) {
-          // 最高画质下连续卡顿自动降级至 Auto (Chzzk) 或高清 (SOOP)
-          if (this.isForcedHighestQuality && this.hls) {
+          // 最高画质下连续卡顿自动降级至 Auto (Chzzk/VOD) 或高清 (SOOP 直播)
+          const inSyncGrace = Date.now() < (this._syncSeekGraceUntil || 0);
+          if (this.isForcedHighestQuality && this.hls && !inSyncGrace) {
             this.highestStallCount = (this.highestStallCount || 0) + 1;
             if (this.highestStallCount >= 2) {
-              if (this.currentStreamData?.platform === 'soop') {
+              if (this.currentStreamData?.platform === 'soop' && !this.isVodMode) {
                 if (this.selectedSoopQuality === 'original') {
                   const fallbackQ = this.currentStreamData?.is1440p ? 'hd8k' : 'hd';
                   const fallbackLabel = fallbackQ === 'hd8k' ? '1080p 高清' : '720p 高清';
@@ -1493,7 +2097,7 @@ class StreamSlot {
 
           // 非致命缓冲卡顿 (网络抖动造成解码滞后):
           if (this.video && !this.video.paused && !this.isUserPaused) {
-            if (!this.isCatchReplayMode) {
+            if (!this.isCatchReplayMode && !this.isVodMode && !this.isAudioSynced) {
               const livePos = this.hls?.liveSyncPosition;
               if (typeof livePos === 'number' && livePos > 0 && Math.abs(livePos - this.video.currentTime) > 5.0) {
                 this.video.currentTime = livePos;
@@ -1501,7 +2105,7 @@ class StreamSlot {
                 this.video.currentTime += 0.05;
               }
             } else if (this.video.currentTime > 0) {
-              // 回看模式下微调 0.05s 越过微缝隙，绝对禁止跳至直播边缘
+              // 回看、VOD 与多屏同步模式下仅微调 0.05s 越过微缝隙，绝对禁止跳至直播边缘
               this.video.currentTime += 0.05;
             }
           }
@@ -1553,10 +2157,40 @@ class StreamSlot {
     return this.video?.currentTime || 0;
   }
 
+  // 读取 Chzzk 直播流内嵌的 com.navercorp.nmss.timestamp 元数据 cue（来自 Better Chzzk）
+  readChzzkCueLatencySec() {
+    if (!this.video || this.currentStreamData?.platform !== 'chzzk' || this.isVodMode || this.isCatchReplayMode) {
+      return null;
+    }
+    const tracks = this.video.textTracks;
+    if (!tracks || tracks.length === 0) return null;
+    try {
+      for (const track of tracks) {
+        if (track.kind !== 'metadata' || !track.activeCues) continue;
+        for (const cue of track.activeCues) {
+          if (cue?.value?.info !== 'com.navercorp.nmss.timestamp' || !cue.value.data) continue;
+          const stamp = JSON.parse(new TextDecoder().decode(cue.value.data));
+          const ingestUtc = stamp?.['ingest-utc'];
+          if (typeof ingestUtc === 'number' && ingestUtc > 0) {
+            const ms = Date.now() - ingestUtc - 1000 * ((this.video.currentTime || 0) - (cue.startTime || 0));
+            if (ms > 0 && ms < 300000) return ms / 1000;
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   // 计算当前真实直播延迟 (精确解决 Chzzk 显示 0s 与 SOOP 延迟计算)
   getLiveLatency() {
     if (!this.video) return 0;
-    if (this.isCatchReplayMode) return 0;
+    if (this.isCatchReplayMode || this.isVodMode) return 0;
+
+    // 0. Chzzk 直播流优先使用服务端内嵌 nmss timestamp cue 计算精确端到端延迟
+    const chzzkCueSec = this.readChzzkCueLatencySec();
+    if (typeof chzzkCueSec === 'number' && chzzkCueSec > 0) {
+      return chzzkCueSec;
+    }
 
     // 1. 如果 Hls.js 原生 latency 可用且有效 (>= 0.5s)
     if (this.hls && typeof this.hls.latency === 'number' && !isNaN(this.hls.latency) && this.hls.latency >= 0.5) {
@@ -1630,7 +2264,7 @@ class StreamSlot {
           this.video.currentTime = Math.max(0, livePos - 1.5);
           this.video.playbackRate = 1.0;
           this.wasPausedResume = false;
-        } else if (this.video && this.video.playbackRate !== 1.0 && !this.isCatchReplayMode) {
+        } else if (this.video && this.video.playbackRate !== 1.0 && !this.isCatchReplayMode && !this.isAudioSyncControllingRate) {
           this.video.playbackRate = 1.0;
         }
       }
@@ -2024,7 +2658,10 @@ class StreamSlot {
   }
 
   takeScreenshot() {
-    if (!this.video.videoWidth) return;
+    if (!this.video || !this.video.videoWidth) {
+      this.showToast('画面尚未就绪');
+      return;
+    }
     const canvas = document.createElement('canvas');
     canvas.width = this.video.videoWidth;
     canvas.height = this.video.videoHeight;
@@ -2037,7 +2674,1024 @@ class StreamSlot {
     a.click();
   }
 
+  isSoopArchiveSupported() {
+    const data = this.currentStreamData;
+    return Boolean(
+      data &&
+      data.platform === 'soop' &&
+      !data.isVod &&
+      !data.isDirectHls &&
+      data.channelId &&
+      data.channelId !== 'custom'
+    );
+  }
+
+  getVodTypeLabel(vodType = '') {
+    const t = String(vodType || '').toUpperCase();
+    if (t === 'CATCH' || t === 'CATCHSTORY') return 'Catch';
+    if (t === 'CLIP') return '切片';
+    return '录像';
+  }
+
+  getCurrentVodPartDuration() {
+    const vidDur = this.video && Number.isFinite(this.video.duration) && this.video.duration > 0 ? this.video.duration : 0;
+    const partDur = Number(this.vodParts[this.currentVodPartIndex]?.durationSec) || 0;
+    return vidDur || partDur || 0;
+  }
+
+  getTotalVodDuration() {
+    if (Array.isArray(this.vodParts) && this.vodParts.length > 1) {
+      const sum = this.vodParts.reduce((s, p) => s + (Number(p?.durationSec) || 0), 0);
+      if (sum > 0) return sum;
+    }
+    return Number(this.currentStreamData?.totalDurationSec) || this.getCurrentVodPartDuration() || 0;
+  }
+
+  getGlobalVodTime() {
+    const part = this.vodParts[this.currentVodPartIndex];
+    const base = Number(part?.cumulativeStartSec) || 0;
+    return base + (this.video?.currentTime || 0);
+  }
+
+  applyVodModeUI(isVod) {
+    this.isVodMode = Boolean(isVod);
+    this.dom?.classList.toggle('is-vod-mode', this.isVodMode);
+    if (this.vodBar) {
+      this.vodBar.classList.toggle('active', this.isVodMode);
+    }
+    if (!this.isVodMode) {
+      this.vodCtrl?.resetForNewVod();
+      this.closeVodClipBar();
+      if (this.vodClipStartInput) this.vodClipStartInput.value = '';
+      if (this.vodClipEndInput) this.vodClipEndInput.value = '';
+      if (this.vodPartsWrap) this.vodPartsWrap.innerHTML = '';
+      if (this.vodChapterSplits) this.vodChapterSplits.innerHTML = '';
+      if (this.vodSeekTip) this.vodSeekTip.style.display = 'none';
+      if (this.vodTimeText) this.vodTimeText.style.display = 'none';
+      if (this.vodTimeInput) this.vodTimeInput.style.display = 'none';
+      this.hideVodFineFilmstrip();
+      this.hideVodKeyHud();
+      this.setVodPlaybackRate(1.0);
+      if (this.vodWallTimeText) {
+        this.vodWallTimeText.textContent = '';
+        this.vodWallTimeText.style.display = 'none';
+      }
+      if (this.btnVodOrigin) this.btnVodOrigin.style.display = 'none';
+      if (this.txtDuration) this.txtDuration.textContent = '--:--:--';
+      window.__KRSTREAM_APP__?.closeVodTimelineIfSlot(this);
+    } else if (this.vodTimeText) {
+      this.vodTimeText.style.display = 'inline-block';
+    }
+    const data = this.currentStreamData;
+    const platform = data?.platform || 'soop';
+    const hasStats = Boolean(this.isVodMode && platform === 'soop' && data?.stationNo && data?.bbsNo);
+    const hasChat = Boolean(
+      this.isVodMode && (
+        platform === 'chzzk'
+          ? Boolean(data?.videoChatEnabled || this.vodParts?.some((p) => p?.videoChatEnabled))
+          : this.vodParts?.some((p) => p?.chatUrl)
+      )
+    );
+    const hasVodSubs = Boolean(
+      !this.isVodMode || (platform === 'soop' && this.vodParts?.some((p) => p?.fileInfoKey || p?.fileKey))
+    );
+    if (this.btnVodSpeed) this.btnVodSpeed.style.display = this.isVodMode ? 'inline-flex' : 'none';
+    if (this.btnVodStat) this.btnVodStat.style.display = hasStats ? 'inline-flex' : 'none';
+    if (this.btnVodTl) this.btnVodTl.style.display = this.isVodMode ? 'inline-flex' : 'none';
+    if (this.btnVodClip) this.btnVodClip.style.display = this.isVodMode ? 'inline-flex' : 'none';
+    if (this.btnArchiveDl) {
+      if (this.isVodMode) {
+        this.btnArchiveDl.style.display = 'inline-flex';
+        this.btnArchiveDl.title = this.vodParts.length > 1 ? '下载当前分段' : '下载视频';
+      } else {
+        this.btnArchiveDl.style.display = this.isSoopArchiveSupported() ? 'inline-flex' : 'none';
+        this.btnArchiveDl.title = '从头下载';
+      }
+    }
+
+    const liveOnlyEls = [
+      this.btnCtrlCatchup,
+      this.btnCtrlReplay,
+      this.tagLatency,
+      this.btnRecord,
+      this.btnSubHistory,
+      this.selectCdn,
+      this.superChatEngine?.btnEl
+    ];
+    for (const el of liveOnlyEls) {
+      if (!el) continue;
+      el.style.display = this.isVodMode ? 'none' : '';
+    }
+
+    if (this.btnSubs) {
+      this.btnSubs.style.display = hasVodSubs ? '' : 'none';
+    }
+    if (this.danmakuEngine?.btnEl) {
+      this.danmakuEngine.btnEl.style.display = (!this.isVodMode || hasChat) ? '' : 'none';
+    }
+  }
+
+  showVodKeyHud(text, { sticky = false, duration = 900 } = {}) {
+    if (!this.vodKeyHud) return;
+    if (this._vodKeyHudTimer) {
+      clearTimeout(this._vodKeyHudTimer);
+      this._vodKeyHudTimer = null;
+    }
+    this.vodKeyHud.textContent = text;
+    this.vodKeyHud.style.display = 'inline-flex';
+    if (!sticky) {
+      this._vodKeyHudTimer = setTimeout(() => {
+        this.hideVodKeyHud();
+      }, duration);
+    }
+  }
+
+  hideVodKeyHud() {
+    if (this._vodKeyHudTimer) {
+      clearTimeout(this._vodKeyHudTimer);
+      this._vodKeyHudTimer = null;
+    }
+    if (this.vodKeyHud) {
+      this.vodKeyHud.style.display = 'none';
+    }
+  }
+
+  setVodPlaybackRate(rate) {
+    const clean = Math.max(0.25, Math.min(4.0, Number(rate) || 1.0));
+    this.vodPlaybackRate = clean;
+    if (this.video && this.isVodMode) {
+      this.video.playbackRate = clean;
+    }
+    if (this.btnVodSpeed) {
+      const label = Number.isInteger(clean) ? `${clean.toFixed(1)}x` : `${clean}x`;
+      this.btnVodSpeed.textContent = label;
+      this.btnVodSpeed.classList.toggle('active', Math.abs(clean - 1.0) > 0.01);
+    }
+  }
+
+  showVodSpeedMenu(clientX, clientY) {
+    let menu = document.getElementById('vod-speed-menu');
+    if (!menu) {
+      menu = document.createElement('div');
+      menu.id = 'vod-speed-menu';
+      menu.className = 'card-context-menu vod-speed-menu';
+      document.addEventListener('click', (ev) => {
+        if (!menu.contains(ev.target)) menu.classList.remove('active');
+      });
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape') menu.classList.remove('active');
+      });
+    }
+    const mountHost = document.fullscreenElement || document.body;
+    if (menu.parentElement !== mountHost) mountHost.appendChild(menu);
+
+    const rates = [3.0, 2.0, 1.75, 1.5, 1.25, 1.0, 0.75, 0.5];
+    const cur = this.vodPlaybackRate || 1.0;
+    menu.innerHTML = rates.map((r) => {
+      const txt = Number.isInteger(r) ? `${r.toFixed(1)}x` : `${r}x`;
+      const active = Math.abs(cur - r) < 0.01;
+      return `<button class="menu-item-btn" data-vod-rate="${r}"><span>${active ? '✓ ' : ''}${txt}</span></button>`;
+    }).join('');
+
+    const menuW = 92;
+    const menuH = 232;
+    const x = Math.min(window.innerWidth - menuW - 10, Math.max(10, clientX - menuW / 2));
+    const y = Math.min(window.innerHeight - menuH - 10, Math.max(10, clientY - menuH - 8));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+    menu.classList.add('active');
+
+    menu.querySelectorAll('[data-vod-rate]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        menu.classList.remove('active');
+        const r = parseFloat(btn.dataset.vodRate);
+        if (!isNaN(r)) this.setVodPlaybackRate(r);
+      });
+    });
+  }
+
+  updateVodHoverPreview(sec, clientX, rect) {
+    if (!this.vodSeekTip) return;
+    const mapped = mapGlobalSecondsToPart(sec, this.vodParts);
+    const chapSuffix = this.vodParts.length > 1 ? ` · P${mapped.partIndex + 1}` : '';
+    const wallMs = computeVodWallClockMs(this.vodParts, mapped.partIndex, mapped.localSeconds);
+    const wallSuffix = Number.isFinite(wallMs) ? `\n${formatShortWallClockTime(wallMs)}` : '';
+    const frame = getVodStoryboardFrame(this.vodParts, sec);
+
+    if (this.vodPreviewThumb) {
+      if (frame?.url) {
+        this.vodPreviewThumb.style.display = 'block';
+        this.vodPreviewThumb.style.backgroundImage = `url("${frame.url.replace(/"/g, '\\"')}")`;
+        this.vodPreviewThumb.style.backgroundSize = frame.bgSize;
+        this.vodPreviewThumb.style.backgroundPosition = frame.bgPos;
+        this.vodSeekTip.classList.add('has-thumb');
+      } else {
+        this.vodPreviewThumb.style.display = 'none';
+        this.vodSeekTip.classList.remove('has-thumb');
+      }
+    }
+    if (this.vodPreviewLabel) {
+      this.vodPreviewLabel.textContent = `${formatVodTime(sec)}${chapSuffix}${wallSuffix}`;
+    } else {
+      this.vodSeekTip.textContent = `${formatVodTime(sec)}${chapSuffix}${wallSuffix}`;
+    }
+    this.vodSeekTip.style.display = 'flex';
+    const tipW = this.vodSeekTip.offsetWidth || (frame ? 166 : 96);
+    const left = Math.max(4, Math.min(rect.width - tipW - 4, (clientX - rect.left) - tipW / 2));
+    this.vodSeekTip.style.left = `${left}px`;
+  }
+
+  renderVodFineFilmstrip(targetGlobalSec) {
+    if (!this.vodFilmstrip || !this.vodFilmstripTrack) return;
+    const total = this.getTotalVodDuration();
+    if (total <= 0) return;
+
+    this.vodFilmstrip.style.display = 'flex';
+    const clamped = Math.max(0, Math.min(total, targetGlobalSec));
+    const mapped = mapGlobalSecondsToPart(clamped, this.vodParts);
+    const chapSuffix = this.vodParts.length > 1 ? ` · P${mapped.partIndex + 1}` : '';
+    const wallMs = computeVodWallClockMs(this.vodParts, mapped.partIndex, mapped.localSeconds);
+    const wallSuffix = Number.isFinite(wallMs) ? ` · ${formatShortWallClockTime(wallMs)}` : '';
+
+    if (this.vodFilmstripMeta) {
+      this.vodFilmstripMeta.textContent = `${formatVodTime(clamped)}${chapSuffix}${wallSuffix}`;
+    }
+
+    const centerFrame = getVodStoryboardFrame(this.vodParts, clamped);
+    const tileStep = centerFrame ? Math.max(1, centerFrame.intervalSec) : 5;
+    const tileWidth = 112;
+    const baseIdx = Math.floor(clamped / tileStep);
+    const frac = (clamped - baseIdx * tileStep) / tileStep; // 0..1 within center tile
+    const shiftPx = -(frac - 0.5) * tileWidth;
+
+    const tiles = [];
+    for (let offset = -3; offset <= 3; offset += 1) {
+      const tileSec = (baseIdx + offset) * tileStep;
+      const inRange = tileSec >= 0 && tileSec <= total;
+      const fr = inRange ? getVodStoryboardFrame(this.vodParts, tileSec) : null;
+      const isCenter = offset === 0;
+      if (fr?.url) {
+        const safeUrl = fr.url.replace(/"/g, '&quot;');
+        tiles.push(
+          `<div class="vod-filmstrip-tile${isCenter ? ' is-center' : ''}" style="background-image:url(&quot;${safeUrl}&quot;);background-size:${fr.bgSize};background-position:${fr.bgPos};">` +
+          `<span class="vod-filmstrip-tile-time">${formatVodTime(tileSec)}</span></div>`
+        );
+      } else {
+        tiles.push(
+          `<div class="vod-filmstrip-tile is-blank${isCenter ? ' is-center' : ''}">` +
+          `<span class="vod-filmstrip-tile-time">${inRange ? formatVodTime(tileSec) : ''}</span></div>`
+        );
+      }
+    }
+    this.vodFilmstripTrack.innerHTML = tiles.join('');
+    this.vodFilmstripTrack.style.transform = `translateX(${shiftPx.toFixed(1)}px)`;
+  }
+
+  hideVodFineFilmstrip() {
+    if (this.vodFilmstrip) {
+      this.vodFilmstrip.style.display = 'none';
+    }
+    if (!this.isClipBarOpen && (!this.vodCtrl || this.vodCtrl.statMode === 'off')) {
+      this.slotControls?.classList.remove('vod-pinned');
+    }
+  }
+
+  seekByVodDelta(deltaSec, { silentHud = false } = {}) {
+    if (!this.isVodMode) return;
+    const total = this.getTotalVodDuration();
+    const cur = this.getGlobalVodTime();
+    const next = Math.max(0, total > 0 ? Math.min(total - 0.2, cur + deltaSec) : cur + deltaSec);
+    this.seekToGlobalVodTime(next);
+    if (!silentHud) {
+      const sign = deltaSec > 0 ? '+' : '';
+      this.showVodKeyHud(`${sign}${Math.round(deltaSec)}s`);
+    }
+  }
+
+  toggleVodPlayPause() {
+    if (!this.video) return;
+    const btnPlayPause = this.dom?.querySelector(`#btn-playpause-${this.slotId}`);
+    if (this.video.paused) {
+      this.video.play().catch(() => {});
+      if (btnPlayPause) {
+        btnPlayPause.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>`;
+      }
+      this.isUserPaused = false;
+      this.showVodKeyHud('播放');
+    } else {
+      this.video.pause();
+      if (btnPlayPause) {
+        btnPlayPause.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>`;
+      }
+      this.isUserPaused = true;
+      this.showVodKeyHud('暂停');
+    }
+  }
+
+  async downloadCurrentVodFull() {
+    if (!this.isVodMode) return;
+    const app = window.__KRSTREAM_APP__;
+    const part = this.vodParts[this.currentVodPartIndex];
+    if (!app?.archiveManager || !part?.url) {
+      this.showToast('录像流尚未就绪');
+      return;
+    }
+    if (typeof window.showSaveFilePicker !== 'function') {
+      alert('当前浏览器不支持 File System Access API，无法直接写入文件');
+      return;
+    }
+
+    const data = this.currentStreamData || {};
+    const isTsVod = Boolean(data.isTsVod || data.platform === 'chzzk');
+    const partSuffix = this.vodParts.length > 1 ? ` P${this.currentVodPartIndex + 1}` : '';
+    const suggestedName = buildVodClipFilename({
+      bjId: data.streamer || data.channelId || (data.platform || 'soop'),
+      titleNo: part.titleNo || data.titleNo || 'vod',
+      title: `${data.title || ''}${partSuffix}`,
+      ext: isTsVod ? 'ts' : 'mp4',
+      isFull: true
+    });
+
+    let fileHandle;
+    try {
+      fileHandle = await window.showSaveFilePicker({
+        suggestedName,
+        types: isTsVod
+          ? [{ description: 'TS 视频 (无损)', accept: { 'video/mp2t': ['.ts'] } }]
+          : [{ description: 'MP4 视频', accept: { 'video/mp4': ['.mp4'] } }]
+      });
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      alert('打开保存对话框失败: ' + (err?.message || '未知错误'));
+      return;
+    }
+
+    app.openDownloadPanel();
+    try {
+      await app.archiveManager.startVodClipTask({
+        titleNo: part.titleNo || data.titleNo || '',
+        bjId: data.channelId || '',
+        streamer: data.streamer || data.channelId || (data.platform === 'chzzk' ? 'Chzzk' : 'SOOP'),
+        title: `${data.title || `VOD #${data.titleNo}`}${partSuffix}`,
+        manifestUrl: part.url,
+        quality: 'best',
+        startSec: 0,
+        endSec: Infinity,
+        isFull: true,
+        fileHandle
+      });
+    } catch (err) {
+      alert('启动下载失败: ' + (err?.message || '写入文件失败'));
+    }
+  }
+
+  updateVodStatButtonUI(mode = 'off') {
+    if (!this.btnVodStat) return;
+    const labels = { off: '热度', chat: '聊天热度', viewer: '观众人数', up: 'UP 热度' };
+    this.btnVodStat.classList.toggle('active', mode !== 'off');
+    if (this.ctrlVodStatTag) {
+      this.ctrlVodStatTag.textContent = labels[mode] || '热度';
+    }
+  }
+
+  showVodStatMenu(clientX, clientY) {
+    let menu = document.getElementById('vod-stat-menu');
+    if (!menu) {
+      menu = document.createElement('div');
+      menu.id = 'vod-stat-menu';
+      menu.className = 'card-context-menu vod-stat-menu';
+      document.addEventListener('click', (ev) => {
+        if (!menu.contains(ev.target)) menu.classList.remove('active');
+      });
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape') menu.classList.remove('active');
+      });
+    }
+    const mountHost = document.fullscreenElement || document.body;
+    if (menu.parentElement !== mountHost) mountHost.appendChild(menu);
+
+    const cur = this.vodCtrl?.statMode || 'off';
+    const items = [
+      { id: 'off', label: '关闭' },
+      { id: 'chat', label: '聊天热度' },
+      { id: 'viewer', label: '观众人数' },
+      { id: 'up', label: 'UP 热度' }
+    ];
+    menu.innerHTML = items.map((it) => `
+      <button class="menu-item-btn" data-stat-mode="${it.id}">
+        <span>${cur === it.id ? '✓ ' : ''}${it.label}</span>
+      </button>
+    `).join('');
+
+    const x = Math.min(window.innerWidth - 130, Math.max(10, clientX - 40));
+    const y = Math.min(window.innerHeight - 130, Math.max(10, clientY - 125));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+    menu.classList.add('active');
+
+    menu.querySelectorAll('[data-stat-mode]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        menu.classList.remove('active');
+        this.vodCtrl?.setStatMode(btn.dataset.statMode);
+      });
+    });
+  }
+
+  enterVodPlayback() {
+    const data = this.currentStreamData;
+    if (!data) return;
+    const prefs = getUserPrefs();
+
+    this.isCatchReplayMode = false;
+    this.hasInitialLiveSynced = false;
+    this.isForcedHighestQuality = true;
+    this.highestStallCount = 0;
+    this.networkRetryCount = 0;
+    if (this.networkRetryTimer) clearTimeout(this.networkRetryTimer);
+    if (this.syncTimer) {
+      clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
+    this.stopCatchUp();
+    this.stopCimeUhdCookieRefresh();
+    this.isCimeUhdMode = false;
+    this.replayBar?.classList.remove('active');
+
+    this.danmakuEngine?.stop?.();
+    this.subtitleEngine?.stop?.();
+    this.superChatEngine?.reset?.();
+
+    const parts = Array.isArray(data.vodParts) && data.vodParts.length > 0
+      ? data.vodParts
+      : [{ index: 0, fileOrder: 1, url: data.streamUrl, durationSec: Number(data.totalDurationSec) || 0, cumulativeStartSec: 0 }];
+    this.vodParts = parts;
+    this.vodComments = [];
+    this.vodTimestamps = [];
+    this.vodCommentsLoaded = false;
+
+    this.applyVodModeUI(true);
+    this.closeVodClipBar();
+    if (this.vodClipStartInput) this.vodClipStartInput.value = '';
+    if (this.vodClipEndInput) this.vodClipEndInput.value = '';
+
+    // Restore Danmaku & Subtitle toggle states for VOD replay
+    if (this.danmakuEngine) {
+      const dmOn = data.danmakuEnabled !== undefined ? Boolean(data.danmakuEnabled) : Boolean(prefs.autoDanmaku);
+      this.danmakuEngine.enabled = dmOn;
+      this.danmakuEngine.updateButtonState();
+      if (this.danmakuEngine.containerEl) {
+        this.danmakuEngine.containerEl.style.display = dmOn ? 'block' : 'none';
+      }
+    }
+    if (this.subtitleEngine) {
+      const hasSubSource = parts.some((p) => Boolean(p?.fileInfoKey || p?.fileKey));
+      this.subtitleEngine.setSupported(hasSubSource);
+      const subOn = data.subtitlesEnabled !== undefined ? Boolean(data.subtitlesEnabled) : Boolean(prefs.autoSubs);
+      this.subtitleEngine.enabled = hasSubSource && subOn;
+      this.subtitleEngine.updateButtonState();
+    }
+
+    this.vodCtrl?.resetForNewVod();
+    this.updateVodStatButtonUI('off');
+    window.__KRSTREAM_APP__?.refreshVodTimelineIfSlot(this);
+
+    const loadToken = ++this._vodLoadToken;
+    const seekSec = Math.max(0, Number(data.seekSeconds) || 0);
+    let initPartIndex = 0;
+    let initLocalSeek = 0;
+    if (Number.isInteger(data.preferredPartIndex) && parts[data.preferredPartIndex]) {
+      initPartIndex = data.preferredPartIndex;
+      initLocalSeek = Math.max(0, Number(data.preferredLocalSeek) || 0);
+    } else if (seekSec > 0) {
+      const mapped = mapGlobalSecondsToPart(seekSec, parts);
+      initPartIndex = mapped.partIndex;
+      initLocalSeek = mapped.localSeconds;
+    }
+
+    if (this.txtDuration) {
+      const badge = this.getVodTypeLabel(data.vodType);
+      const totalDur = Number(data.totalDurationSec) || parts.reduce((s, p) => s + (Number(p.durationSec) || 0), 0);
+      this.txtDuration.textContent = totalDur > 0 ? `${badge} · ${formatVodTime(totalDur)}` : badge;
+    }
+
+    this.renderVodMetaRow();
+    this.loadVodPart(initPartIndex, initLocalSeek);
+    this.vodCtrl?.start();
+    this.loadVodComments(loadToken);
+    window.__KRSTREAM_APP__?.multiSyncManager?.onSlotStreamChanged(this);
+    this.manager.saveState();
+  }
+
+  renderVodMetaRow() {
+    const parts = this.vodParts || [];
+    const link = this.currentStreamData?.originalLink || null;
+    const showParts = parts.length > 1;
+    const showOrigin = Boolean(link && (link.type === 'vod' || link.type === 'live'));
+
+    if (this.vodPartsWrap) {
+      if (showParts) {
+        this.vodPartsWrap.innerHTML = parts
+          .map((p, i) => {
+            const startLabel = formatVodTime(Number(p.cumulativeStartSec) || 0);
+            return `<button type="button" class="vod-part-btn${i === this.currentVodPartIndex ? ' active' : ''}" data-part-idx="${i}" title="P${i + 1} (${startLabel})">P${i + 1}</button>`;
+          })
+          .join('');
+      } else {
+        this.vodPartsWrap.innerHTML = '';
+      }
+    }
+
+    // YouTube-style chapter notch dividers along the unified global seek track
+    if (this.vodChapterSplits) {
+      const totalDur = this.getTotalVodDuration();
+      if (showParts && totalDur > 0) {
+        this.vodChapterSplits.innerHTML = parts
+          .slice(1)
+          .map((p) => {
+            const pct = Math.max(0.5, Math.min(99.5, ((Number(p.cumulativeStartSec) || 0) / totalDur) * 100));
+            return `<span class="vod-chapter-split" style="left:${pct.toFixed(2)}%"></span>`;
+          })
+          .join('');
+      } else {
+        this.vodChapterSplits.innerHTML = '';
+      }
+    }
+
+    if (this.btnVodOrigin) {
+      if (showOrigin) {
+        this.btnVodOrigin.style.display = 'inline-flex';
+        this.btnVodOrigin.textContent = link.type === 'vod'
+          ? `跳到原录像 ${formatVodTime(link.globalSeconds || 0)}`
+          : '进入原直播间';
+      } else {
+        this.btnVodOrigin.style.display = 'none';
+      }
+    }
+  }
+
+  loadVodPart(partIndex, localSeekSec = 0) {
+    const part = this.vodParts[partIndex];
+    if (!part || !part.url) return;
+
+    const changedPart = partIndex !== this.currentVodPartIndex;
+    this.currentVodPartIndex = partIndex;
+    this.pendingVodSeekSec = Math.max(0, Number(localSeekSec) || 0);
+    if (this.currentStreamData) {
+      this.currentStreamData.streamUrl = part.url;
+    }
+
+    if (this.vodPartsWrap) {
+      this.vodPartsWrap.querySelectorAll('.vod-part-btn').forEach((btn) => {
+        btn.classList.toggle('active', parseInt(btn.dataset.partIdx, 10) === partIndex);
+      });
+    }
+
+    const globalStart = (Number(part.cumulativeStartSec) || 0) + this.pendingVodSeekSec;
+    const totalDur = Math.max(1, Math.ceil(this.getTotalVodDuration() || 100));
+    if (this.vodSeekSlider) {
+      this.vodSeekSlider.min = '0';
+      this.vodSeekSlider.max = String(totalDur);
+      this.vodSeekSlider.value = String(Math.min(totalDur, Math.floor(globalStart)));
+    }
+    if (this.vodTimeText) {
+      this.vodTimeText.textContent = `${formatVodTime(globalStart)} / ${formatVodTime(totalDur)}`;
+    }
+
+    this.showLoading(this.vodParts.length > 1 ? `正在载入 P${partIndex + 1}...` : '正在载入录像...');
+    const hlsOpts = { isVod: true };
+    if (this.pendingVodSeekSec > 0) {
+      hlsOpts.startPosition = this.pendingVodSeekSec;
+    }
+    this.startHlsPlay(part.url, hlsOpts);
+    this.vodCtrl?.onPartChanged();
+
+    if (changedPart && (this.currentStreamData?.vodType === 'CATCHSTORY' || this.currentStreamData?.platform === 'chzzk') && part.titleNo) {
+      this.vodComments = [];
+      this.vodTimestamps = [];
+      this.vodCommentsLoaded = false;
+      window.__KRSTREAM_APP__?.refreshVodTimelineIfSlot(this);
+      const token = ++this._vodLoadToken;
+      this.loadVodComments(token);
+    }
+  }
+
+  updateVodProgressUI() {
+    if (!this.isVodMode || !this.video) return;
+    const globalCur = Math.max(0, this.getGlobalVodTime());
+    const total = this.getTotalVodDuration();
+    if (this.vodSeekSlider && total > 0) {
+      this.vodSeekSlider.max = String(Math.ceil(total));
+      this.vodSeekSlider.value = String(Math.min(Math.ceil(total), Math.floor(globalCur)));
+    }
+    if (this.vodTimeText) {
+      this.vodTimeText.textContent = `${formatVodTime(globalCur)} / ${formatVodTime(total)}`;
+    }
+  }
+
+  seekToGlobalVodTime(globalSec) {
+    if (!this.isVodMode) return;
+    const mapped = mapGlobalSecondsToPart(globalSec, this.vodParts);
+    if (mapped.partIndex !== this.currentVodPartIndex) {
+      this.loadVodPart(mapped.partIndex, mapped.localSeconds);
+    } else if (this.video) {
+      const dur = this.getCurrentVodPartDuration();
+      const target = dur > 0 ? Math.min(mapped.localSeconds, Math.max(0, dur - 0.5)) : mapped.localSeconds;
+      this.video.currentTime = target;
+      this.updateVodProgressUI();
+      if (this.video.paused) {
+        this.video.play().catch(() => {});
+      }
+    }
+  }
+
+  async loadVodComments(loadToken) {
+    const data = this.currentStreamData;
+    const platform = data?.platform || 'soop';
+    const bjId = data?.channelId || '';
+    const titleNo = this.vodParts[this.currentVodPartIndex]?.titleNo || data?.titleNo || '';
+    const officialEntries = Array.isArray(data?.officialChapters)
+      ? data.officialChapters.map((c) => ({
+          seconds: c.seconds,
+          timeText: formatVodTime(c.seconds),
+          label: c.label,
+          section: '',
+          partIndex: c.partIndex ?? 0,
+          localSeconds: c.localSeconds ?? c.seconds,
+          author: '',
+          isBestTop: true,
+          likeCount: 0,
+          isOfficialChapter: true
+        }))
+      : [];
+
+    if (!titleNo || (platform === 'soop' && !bjId)) {
+      this.vodTimestamps = officialEntries;
+      this.vodCommentsLoaded = true;
+      window.__KRSTREAM_APP__?.refreshVodTimelineIfSlot(this);
+      return;
+    }
+
+    try {
+      const res = await chrome.runtime.sendMessage({
+        action: 'GET_VOD_COMMENTS',
+        payload: {
+          platform,
+          bjId,
+          channelId: bjId,
+          titleNo,
+          videoNo: titleNo,
+          objectType: data?.vodType === 'CLIP' ? 'CLIP' : 'STREAMING_VIDEO',
+          maxPages: 2
+        }
+      });
+      if (this._vodLoadToken !== loadToken) return;
+      const comments = (res?.success && Array.isArray(res.data)) ? res.data : [];
+      this.vodComments = comments;
+      const extracted = extractTimestampsFromComments(comments, this.vodParts, Number(data?.totalDurationSec) || 0);
+      if (officialEntries.length > 0) {
+        const merged = [...officialEntries];
+        const seen = new Set(officialEntries.map((x) => `${x.seconds}|${x.label.slice(0, 24)}`));
+        for (const item of extracted) {
+          const key = `${item.seconds}|${item.label.slice(0, 24)}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            merged.push(item);
+          }
+        }
+        merged.sort((a, b) => a.seconds - b.seconds);
+        this.vodTimestamps = merged;
+      } else {
+        this.vodTimestamps = extracted;
+      }
+    } catch (_) {
+      if (this._vodLoadToken !== loadToken) return;
+      this.vodComments = [];
+      this.vodTimestamps = officialEntries;
+    } finally {
+      if (this._vodLoadToken === loadToken) {
+        this.vodCommentsLoaded = true;
+        window.__KRSTREAM_APP__?.refreshVodTimelineIfSlot(this);
+      }
+    }
+  }
+
+  openVodClipBar() {
+    if (!this.isVodMode || !this.vodClipBar) return;
+    this.isClipBarOpen = true;
+    this.vodClipBar.classList.add('active');
+    this.slotControls?.classList.add('vod-pinned');
+    this.btnVodClip?.classList.add('active');
+    const curGlobal = this.getGlobalVodTime();
+    const totalDur = this.getTotalVodDuration();
+    if (this.vodClipStartInput && !this.vodClipStartInput.value.trim()) {
+      this.vodClipStartInput.value = formatVodTime(curGlobal);
+    }
+    if (this.vodClipEndInput && !this.vodClipEndInput.value.trim()) {
+      const suggestedEnd = totalDur > 0 ? Math.min(totalDur, curGlobal + 60) : curGlobal + 60;
+      this.vodClipEndInput.value = formatVodTime(suggestedEnd);
+    }
+  }
+
+  closeVodClipBar() {
+    this.isClipBarOpen = false;
+    this.vodClipBar?.classList.remove('active');
+    this.btnVodClip?.classList.remove('active');
+    if (!this.vodCtrl || this.vodCtrl.statMode === 'off') {
+      this.slotControls?.classList.remove('vod-pinned');
+    }
+  }
+
+  toggleVodClipBar() {
+    if (this.isClipBarOpen) {
+      this.closeVodClipBar();
+    } else {
+      this.openVodClipBar();
+    }
+  }
+
+  setVodClipPoint(which, globalSec) {
+    if (!this.isVodMode) return;
+    this.isClipBarOpen = true;
+    this.vodClipBar?.classList.add('active');
+    this.slotControls?.classList.add('vod-pinned');
+    this.btnVodClip?.classList.add('active');
+    if (which === 'start' && this.vodClipStartInput) {
+      this.vodClipStartInput.value = formatVodTime(globalSec);
+    } else if (which === 'end' && this.vodClipEndInput) {
+      this.vodClipEndInput.value = formatVodTime(globalSec);
+    }
+  }
+
+  async startVodRangeClipDownload() {
+    if (!this.isVodMode) return;
+    const app = window.__KRSTREAM_APP__;
+    if (!app?.archiveManager || !this.vodParts?.length) {
+      this.showToast('录像流尚未就绪');
+      return;
+    }
+
+    const totalDur = this.getTotalVodDuration();
+    const rawStart = this.vodClipStartInput?.value?.trim() || '';
+    const rawEnd = this.vodClipEndInput?.value?.trim() || '';
+    const globalStart = rawStart ? parseTimeInput(rawStart) : 0;
+    const globalEnd = rawEnd ? parseTimeInput(rawEnd) : (totalDur > 0 ? totalDur : Infinity);
+
+    if (globalStart === null || globalEnd === null || (Number.isFinite(globalEnd) && globalEnd <= globalStart)) {
+      this.showToast('请输入有效的起止时间');
+      return;
+    }
+
+    const mappedStart = mapGlobalSecondsToPart(globalStart, this.vodParts);
+    const mappedEnd = Number.isFinite(globalEnd)
+      ? mapGlobalSecondsToPart(Math.max(globalStart, globalEnd - 0.1), this.vodParts)
+      : { partIndex: mappedStart.partIndex, localSeconds: Infinity };
+
+    if (mappedEnd.partIndex !== mappedStart.partIndex) {
+      this.showToast(`起点与终点跨越 P${mappedStart.partIndex + 1}/P${mappedEnd.partIndex + 1} 分段，请分两次剪辑`);
+      return;
+    }
+
+    const part = this.vodParts[mappedStart.partIndex];
+    if (!part?.url) {
+      this.showToast('录像流尚未就绪');
+      return;
+    }
+
+    const startSec = mappedStart.localSeconds;
+    const endSec = Number.isFinite(globalEnd)
+      ? Math.max(startSec + 1, globalEnd - (Number(part.cumulativeStartSec) || 0))
+      : (Number(part.durationSec) || Infinity);
+
+    if (typeof window.showSaveFilePicker !== 'function') {
+      alert('当前浏览器不支持 File System Access API，无法直接写入文件');
+      return;
+    }
+
+    const data = this.currentStreamData || {};
+    const isTsVod = Boolean(data.isTsVod || data.platform === 'chzzk');
+    const partSuffix = this.vodParts.length > 1 ? ` P${mappedStart.partIndex + 1}` : '';
+    const suggestedName = buildVodClipFilename({
+      bjId: data.streamer || data.channelId || (data.platform || 'soop'),
+      titleNo: data.titleNo || 'vod',
+      title: `${data.title || ''}${partSuffix}`,
+      startSec: globalStart,
+      endSec: globalEnd,
+      ext: isTsVod ? 'ts' : 'mp4'
+    });
+
+    // Must run synchronously inside click gesture before any async IPC
+    let fileHandle;
+    try {
+      fileHandle = await window.showSaveFilePicker({
+        suggestedName,
+        types: isTsVod
+          ? [{ description: 'TS 视频 (无损)', accept: { 'video/mp2t': ['.ts'] } }]
+          : [{ description: 'MP4 视频', accept: { 'video/mp4': ['.mp4'] } }]
+      });
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      alert('打开保存对话框失败: ' + (err?.message || '未知错误'));
+      return;
+    }
+
+    app.openDownloadPanel();
+    try {
+      await app.archiveManager.startVodClipTask({
+        titleNo: data.titleNo || '',
+        bjId: data.channelId || '',
+        streamer: data.streamer || data.channelId || 'SOOP',
+        title: `${data.title || `VOD #${data.titleNo}`}${partSuffix}`,
+        manifestUrl: part.url,
+        quality: 'best',
+        startSec,
+        endSec,
+        fileHandle
+      });
+      this.closeVodClipBar();
+    } catch (err) {
+      alert('启动剪辑下载失败: ' + (err?.message || '写入文件失败'));
+    }
+  }
+
+  async jumpToOriginalVod() {
+    const link = this.currentStreamData?.originalLink;
+    if (!link) return;
+    const linkPlatform = link.platform || this.currentStreamData?.platform || 'soop';
+
+    if (link.type === 'vod' && link.titleNo) {
+      this.showLoading('正在跳转原录像...');
+      try {
+        const inputUrl = linkPlatform === 'chzzk'
+          ? `https://chzzk.naver.com/video/${encodeURIComponent(link.titleNo)}`
+          : `https://vod.sooplive.com/player/${encodeURIComponent(link.titleNo)}`;
+        const res = await chrome.runtime.sendMessage({
+          action: 'RESOLVE_STREAM',
+          payload: {
+            input: inputUrl,
+            options: { seekSeconds: link.globalSeconds || 0 }
+          }
+        });
+        if (res?.success && res.data?.streamUrl) {
+          await this.loadStream({
+            ...res.data,
+            seekSeconds: link.globalSeconds || 0,
+            preferredPartIndex: link.partIndex,
+            preferredLocalSeek: link.seekSeconds
+          });
+        } else {
+          this.hideLoading();
+          this.showToast(res?.error || '原录像不可访问');
+        }
+      } catch (err) {
+        this.hideLoading();
+        this.showToast('跳转失败: ' + (err?.message || '网络异常'));
+      }
+      return;
+    }
+
+    const liveTargetId = link.bjId || link.channelId;
+    if (link.type === 'live' && liveTargetId) {
+      this.showLoading('正在进入原直播间...');
+      try {
+        const app = this.manager?.app || window.__KRSTREAM_APP__;
+        const resolveInput = linkPlatform === 'chzzk'
+          ? `https://chzzk.naver.com/live/${encodeURIComponent(liveTargetId)}`
+          : `https://play.sooplive.com/${encodeURIComponent(liveTargetId)}`;
+        const resolveOptions = { broadNo: link.broadNo || undefined };
+        const res = app?.resolveStreamWithPassword
+          ? await app.resolveStreamWithPassword(resolveInput, resolveOptions, { streamer: this.currentStreamData?.streamer || link.bjId })
+          : await chrome.runtime.sendMessage({
+              action: 'RESOLVE_STREAM',
+              payload: { input: resolveInput, options: resolveOptions }
+            });
+        if (res?.cancelled) {
+          this.hideLoading();
+          return;
+        }
+        if (res?.success && res.data?.isLive) {
+          await this.loadStream(res.data);
+        } else {
+          this.hideLoading();
+          this.showToast('原直播已结束');
+        }
+      } catch (err) {
+        this.hideLoading();
+        this.showToast('进入直播间失败: ' + (err?.message || '网络异常'));
+      }
+    }
+  }
+
+  async copyScreenshotToClipboard() {
+    if (!this.video || !this.video.videoWidth) {
+      this.showToast('画面尚未就绪');
+      return;
+    }
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = this.video.videoWidth;
+      canvas.height = this.video.videoHeight;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(this.video, 0, 0, canvas.width, canvas.height);
+      const blobPromise = new Promise((resolve, reject) => {
+        canvas.toBlob((blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error('生成截图失败'));
+        }, 'image/png');
+      });
+      await navigator.clipboard.write([
+        new ClipboardItem({ 'image/png': blobPromise })
+      ]);
+      this.showToast('已复制截图');
+    } catch (err) {
+      this.showToast('复制截图失败: ' + (err?.message || '无权限'));
+    }
+  }
+
+  showVideoContextMenu(clientX, clientY) {
+    const cardMenu = document.getElementById('card-context-menu');
+    if (cardMenu) cardMenu.classList.remove('active');
+
+    let menu = document.getElementById('video-context-menu');
+    if (!menu) {
+      menu = document.createElement('div');
+      menu.id = 'video-context-menu';
+      menu.className = 'card-context-menu video-context-menu';
+      document.addEventListener('click', (ev) => {
+        if (!menu.contains(ev.target)) {
+          menu.classList.remove('active');
+        }
+      });
+      document.addEventListener('contextmenu', (ev) => {
+        if (!ev.target?.closest?.('.video-container')) {
+          menu.classList.remove('active');
+        }
+      });
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape') {
+          menu.classList.remove('active');
+        }
+      });
+    } else {
+      menu.className = 'card-context-menu video-context-menu';
+    }
+
+    const mountHost = document.fullscreenElement || document.body;
+    if (menu.parentElement !== mountHost) {
+      mountHost.appendChild(menu);
+    }
+
+    menu.dataset.slotId = String(this.slotId);
+    const isVod = this.isVodMode;
+    const isSoop = !isVod && this.isSoopArchiveSupported();
+    const vodDlLabel = this.vodParts.length > 1 ? `下载当前分段 P${this.currentVodPartIndex + 1}` : '下载视频';
+    const debugLabel = this.isDebugOpen ? '隐藏统计信息' : '统计信息';
+    menu.innerHTML = `
+      <button class="menu-item-btn" data-action="copy-snap"><span>截图并复制</span></button>
+      <button class="menu-item-btn" data-action="save-snap"><span>保存截图</span></button>
+      ${isVod ? `<button class="menu-item-btn" data-action="vod-download"><span>${vodDlLabel}</span></button>` : ''}
+      ${isVod ? '<button class="menu-item-btn" data-action="vod-clip"><span>剪辑</span></button>' : ''}
+      ${isSoop ? '<button class="menu-item-btn" data-action="archive-dl"><span>从头下载</span></button>' : ''}
+      <div class="menu-divider"></div>
+      <button class="menu-item-btn" data-action="toggle-debug"><span>${debugLabel}</span></button>
+    `;
+
+    const menuWidth = 168;
+    const menuHeight = isVod ? 168 : (isSoop ? 140 : 112);
+    const x = Math.min(window.innerWidth - menuWidth - 10, Math.max(10, clientX));
+    const y = Math.min(window.innerHeight - menuHeight - 10, Math.max(10, clientY));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+    menu.classList.add('active');
+
+    menu.querySelectorAll('.menu-item-btn').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        menu.classList.remove('active');
+        const action = btn.dataset.action;
+        if (action === 'copy-snap') {
+          this.copyScreenshotToClipboard();
+        } else if (action === 'save-snap') {
+          this.takeScreenshot();
+        } else if (action === 'vod-download') {
+          this.downloadCurrentVodFull();
+        } else if (action === 'vod-clip') {
+          this.openVodClipBar();
+        } else if (action === 'archive-dl') {
+          window.__KRSTREAM_APP__?.startSoopArchiveDownloadFromSlot(this);
+        } else if (action === 'toggle-debug') {
+          this.toggleDebugInfo();
+        }
+      });
+    });
+  }
+
   populateQualities(levels) {
+    if (this.isVodMode && (!levels || levels.length === 0)) {
+      this.selectQuality.innerHTML = '<option value="-1">原画</option>';
+      return;
+    }
     if (this.currentStreamData?.platform === 'soop' && (!levels || levels.length === 0)) {
       const is1440 = Boolean(
         this.currentStreamData.is1440p ||
@@ -2845,7 +4499,7 @@ class StreamSlot {
       });
 
       const updateMuteState = () => {
-        const isMuted = this.video.muted || this.video.volume === 0;
+        const isMuted = this.isMuted();
         btnMute.innerHTML = isMuted
           ? '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><line x1="1" y1="1" x2="23" y2="23"/><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>'
           : '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
@@ -2854,7 +4508,8 @@ class StreamSlot {
       this.video.addEventListener('volumechange', updateMuteState);
 
       btnMute.addEventListener('click', () => {
-        this.video.muted = !this.video.muted;
+        this.toggleMute();
+        updateMuteState();
       });
 
       btnDanmaku.addEventListener('click', () => {
@@ -3012,6 +4667,15 @@ class StreamSlot {
       this.superChatEngine.destroy();
       this.superChatEngine = null;
     }
+    if (this.vodCtrl) {
+      this.vodCtrl.destroy();
+      this.vodCtrl = null;
+    }
+    this._cleanupFineDrag?.();
+    this._cleanupFineDrag = null;
+    this.hideVodKeyHud();
+    document.getElementById('vod-speed-menu')?.classList.remove('active');
+    document.getElementById('vod-stat-menu')?.classList.remove('active');
     if (this._onDocClickCatchup) {
       document.removeEventListener('click', this._onDocClickCatchup);
       this._onDocClickCatchup = null;
@@ -3042,6 +4706,12 @@ class StreamSlot {
       this.catchupMenu.parentNode.removeChild(this.catchupMenu);
       this.catchupMenu = null;
     }
+    const videoMenu = document.getElementById('video-context-menu');
+    if (videoMenu && videoMenu.dataset.slotId === String(this.slotId)) {
+      videoMenu.classList.remove('active');
+    }
+    window.__KRSTREAM_APP__?.closeVodTimelineIfSlot(this);
+    window.__KRSTREAM_APP__?.multiSyncManager?.detachSlot(this.slotId);
     if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
       this.mediaRecorder.stop();
     }
@@ -3234,6 +4904,7 @@ class SlotManager {
     this.slotOrder.splice(srcIdx, 1);
     this.slotOrder.splice(tgtIdx, 0, sourceId);
     this.updateSlotOrderStyles();
+    window.__KRSTREAM_APP__?.multiSyncManager?._notify();
     this.saveState();
   }
 
@@ -3297,8 +4968,12 @@ class SlotManager {
       const slot = this.slots.get(id);
       if (slot && slot.currentStreamData) {
         const { password: _pwd, fanTicket: _ftk, ...safeStreamData } = slot.currentStreamData;
+        const vodExtra = slot.isVodMode
+          ? { streamUrl: '', seekSeconds: Math.floor(slot.getGlobalVodTime()) }
+          : {};
         state.push({
           ...safeStreamData,
+          ...vodExtra,
           selectedCdn: slot.selectedCdn || 'default',
           safeCatchupDistance: slot.safeCatchupDistance || 2.0,
           scEnabled: slot.superChatEngine?.enabled !== false,
@@ -4083,6 +5758,7 @@ class AppHub {
 
   showCardMenu(e, item, isDirectLinkOnly = false) {
     if (!this.contextMenu) return;
+    document.getElementById('video-context-menu')?.classList.remove('active');
     const isPinned = this.isPinned(item);
     const cdns = PLATFORM_CDNS[item.platform] || [];
 
@@ -4100,6 +5776,8 @@ class AppHub {
 
     let generalHtml = '';
     if (!isDirectLinkOnly) {
+      const canVodBrowser = item.platform === 'soop' || item.platform === 'chzzk';
+      const canArchiveDownload = item.platform === 'soop' && Boolean(item.isLive);
       generalHtml = `
         <button class="menu-item-btn" data-action="toggle-pin">
           <span>${isPinned ? '取消置顶' : '置顶'}</span>
@@ -4107,6 +5785,16 @@ class AppHub {
         <button class="menu-item-btn" data-action="play-new">
           <span>新窗口播放</span>
         </button>
+        ${canVodBrowser ? `
+          <button class="menu-item-btn" data-action="vod-browser">
+            <span>录像与切片</span>
+          </button>
+        ` : ''}
+        ${canArchiveDownload ? `
+          <button class="menu-item-btn" data-action="archive-download">
+            <span>从头下载</span>
+          </button>
+        ` : ''}
         <button class="menu-item-btn" data-action="open-origin">
           <span>打开原直播间</span>
         </button>
@@ -4117,7 +5805,10 @@ class AppHub {
     this.contextMenu.innerHTML = `${generalHtml}${cdnHtml}`;
 
     const menuWidth = 200;
-    const menuHeight = isDirectLinkOnly ? (cdns.length * 28 + 30) : (cdns.length * 28 + 130);
+    const extraHeight = !isDirectLinkOnly
+      ? (item.platform === 'soop' ? (item.isLive ? 56 : 28) : (item.platform === 'chzzk' ? 28 : 0))
+      : 0;
+    const menuHeight = isDirectLinkOnly ? (cdns.length * 28 + 30) : (cdns.length * 28 + 130 + extraHeight);
     const x = Math.min(window.innerWidth - menuWidth - 10, Math.max(10, e.clientX));
     const y = Math.min(window.innerHeight - menuHeight - 10, Math.max(10, e.clientY));
     this.contextMenu.style.left = `${x}px`;
@@ -4134,6 +5825,10 @@ class AppHub {
         } else if (action === 'play-new') {
           const slot = this.slotManager.createSlot();
           slot.loadStream(item);
+        } else if (action === 'vod-browser') {
+          this.openVodBrowser(item);
+        } else if (action === 'archive-download') {
+          this.startSoopArchiveDownloadFromItem(item);
         } else if (action === 'open-origin') {
           const originUrl = this.getOriginalStreamUrl(item);
           if (originUrl) {
@@ -4173,6 +5868,11 @@ class AppHub {
 
     this.bindEvents();
     this.initPreferencesModal();
+    this.initDownloadManager();
+    this.initMultiSyncManager();
+    this.initVodBrowserModal();
+    this.initVodTimelinePanel();
+    this.initVodKeyboardControls();
     if (localStorage.getItem('krstream_sidebar_collapsed') === 'true') {
       this.sidebar.classList.add('collapsed');
     }
@@ -4184,6 +5884,1808 @@ class AppHub {
       this.startAutoRefresh();
     }
     this.parseUrlParams();
+  }
+
+  initDownloadManager() {
+    this.downloadPanel = document.getElementById('download-panel');
+    this.downloadBadge = document.getElementById('download-badge');
+    this.downloadListEl = document.getElementById('dl-task-list');
+    this.downloadQuickInput = document.getElementById('dl-quick-input');
+
+    this.archiveManager = new SoopArchiveDownloadManager({
+      workers: 12,
+      pollIntervalMs: 10000,
+      fetchCatchReplay: async (bjId, broadNo) => {
+        const res = await chrome.runtime.sendMessage({
+          action: 'GET_SOOP_REPLAY',
+          payload: { bjId, broadNo }
+        });
+        if (!res || !res.success || !res.data) {
+          throw new Error(res?.error || '获取 SOOP Catch 归档失败');
+        }
+        return res.data;
+      },
+      fetchBroadcastStatus: async (bjId, broadNo, roomPassword = '') => {
+        const res = await chrome.runtime.sendMessage({
+          action: 'RESOLVE_STREAM',
+          payload: {
+            input: `https://play.sooplive.com/${bjId}`,
+            options: { broadNo, password: roomPassword || undefined }
+          }
+        });
+        if (!res || !res.success || !res.data) return null;
+        return {
+          isLive: Boolean(res.data.isLive),
+          requiresPassword: Boolean(res.data.requiresPassword),
+          broadNo: res.data.bno || res.data.broadNo || ''
+        };
+      },
+      onChange: (tasks) => this.renderDownloadTasks(tasks)
+    });
+
+    this.archiveManager.loadPersistedTasks().catch(() => {});
+
+    const btnOpen = document.getElementById('btn-open-downloads');
+    const btnClose = document.getElementById('btn-close-downloads');
+    const btnStart = document.getElementById('btn-dl-quick-start');
+
+    btnOpen?.addEventListener('click', () => {
+      if (!this.downloadPanel) return;
+      const isHidden = this.downloadPanel.style.display === 'none';
+      if (isHidden) {
+        this.closeVodTimelinePanel();
+        this.closeSyncPanel();
+        this.downloadPanel.style.display = 'flex';
+        this.renderDownloadTasks(this.archiveManager.getTasks());
+      } else {
+        this.downloadPanel.style.display = 'none';
+      }
+    });
+    btnClose?.addEventListener('click', () => {
+      if (this.downloadPanel) this.downloadPanel.style.display = 'none';
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.downloadPanel && this.downloadPanel.style.display !== 'none') {
+        this.downloadPanel.style.display = 'none';
+      }
+    });
+
+    // Event delegation on task list so rapid progress updates never swallow button clicks.
+    this.downloadListEl?.addEventListener('click', async (ev) => {
+      const btn = ev.target?.closest?.('[data-dl-action]');
+      if (!btn || !this.archiveManager) return;
+      const action = btn.dataset.dlAction;
+      const id = btn.dataset.dlId;
+      if (!id) return;
+      try {
+        if (action === 'pause') {
+          await this.archiveManager.pauseTask(id);
+        } else if (action === 'finish') {
+          await this.archiveManager.finishTask(id);
+        } else if (action === 'resume') {
+          await this.archiveManager.resumeTask(id);
+        } else if (action === 'remove') {
+          await this.archiveManager.removeTask(id);
+        }
+      } catch (err) {
+        alert('操作失败: ' + (err?.message || '未知错误'));
+      }
+    });
+
+    const handleQuickStart = () => {
+      const val = this.downloadQuickInput?.value?.trim();
+      if (!val) return;
+      if (/vod\.sooplive\.(?:com|co\.kr)\/player\//i.test(val) || /chzzk\.naver\.com\/(?:video|clips)\//i.test(val)) {
+        if (this.downloadQuickInput) this.downloadQuickInput.value = '';
+        this.downloadVodItemDirect({ url: val });
+        return;
+      }
+      const parsed = parseSoopTarget(val);
+      if (!parsed) {
+        alert('请输入有效的 SOOP 直播链接或主播 ID');
+        return;
+      }
+      this.startSoopArchiveDownload({ bjId: parsed.bjId, broadNo: parsed.broadNo || '' });
+    };
+    btnStart?.addEventListener('click', handleQuickStart);
+    this.downloadQuickInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') handleQuickStart();
+    });
+
+    window.addEventListener('beforeunload', (e) => {
+      if (this.archiveManager && this.archiveManager.getActiveCount() > 0) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+  }
+
+  openDownloadPanel() {
+    this.closeVodTimelinePanel();
+    this.closeSyncPanel();
+    if (this.downloadPanel) {
+      this.downloadPanel.style.display = 'flex';
+    }
+  }
+
+  startSoopArchiveDownloadFromSlot(slot) {
+    if (!slot?.isSoopArchiveSupported?.()) return;
+    const data = slot.currentStreamData;
+    this.startSoopArchiveDownload({
+      bjId: data.channelId,
+      broadNo: data.bno || data.broadNo || '',
+      streamer: data.streamer || data.channelId,
+      title: data.title || '',
+      password: data.password || ''
+    });
+  }
+
+  startSoopArchiveDownloadFromItem(item) {
+    if (!item || item.platform !== 'soop') return;
+    this.startSoopArchiveDownload({
+      bjId: item.channelId,
+      broadNo: item.broadNo ? String(item.broadNo) : '',
+      streamer: item.streamer || item.channelId,
+      title: item.title || '',
+      password: ''
+    });
+  }
+
+  async startSoopArchiveDownload({ bjId, broadNo = '', streamer = '', title = '', password = '' }) {
+    if (!this.archiveManager) return;
+
+    // Avoid redundant Save dialog when this broadcast already has an active or resumable task.
+    if (broadNo) {
+      const existing = this.archiveManager.getTaskByBroadcast(bjId, broadNo);
+      if (existing) {
+        this.openDownloadPanel();
+        if (existing.status === 'catching' || existing.status === 'tailing' || existing.status === 'reconnecting') {
+          this.renderDownloadTasks(this.archiveManager.getTasks());
+          return;
+        }
+        if ((existing.status === 'paused' || existing.status === 'error') && existing.fileHandle) {
+          if (password) existing._roomPassword = password;
+          try {
+            await this.archiveManager.resumeTask(existing.id);
+          } catch (err) {
+            alert('继续下载失败: ' + (err?.message || '未知错误'));
+          }
+          return;
+        }
+      }
+    }
+
+    if (typeof window.showSaveFilePicker !== 'function') {
+      alert('当前浏览器不支持 File System Access API，无法直接写入大文件');
+      return;
+    }
+
+    // Must run synchronously inside user click gesture before any async IPC.
+    const suggestedName = buildArchiveFilename({
+      bjId,
+      broadNo: broadNo || 'live',
+      title: title || streamer || bjId
+    });
+    let fileHandle;
+    try {
+      fileHandle = await window.showSaveFilePicker({
+        suggestedName,
+        types: [{ description: 'MP4 视频', accept: { 'video/mp4': ['.mp4'] } }]
+      });
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      alert('打开保存对话框失败: ' + (err?.message || '未知错误'));
+      return;
+    }
+
+    this.openDownloadPanel();
+
+    let resolvedBj = bjId;
+    let resolvedBno = broadNo;
+    let resolvedStreamer = streamer || bjId;
+    let resolvedTitle = title;
+
+    if (!resolvedBno || !resolvedTitle) {
+      try {
+        const res = await chrome.runtime.sendMessage({
+          action: 'RESOLVE_STREAM',
+          payload: {
+            input: `https://play.sooplive.com/${resolvedBj}`,
+            options: { broadNo: resolvedBno || undefined, password: password || undefined }
+          }
+        });
+        if (res?.success && res.data) {
+          resolvedBno = resolvedBno || String(res.data.bno || res.data.broadNo || '');
+          resolvedStreamer = res.data.streamer || resolvedStreamer;
+          resolvedTitle = res.data.title || resolvedTitle;
+        }
+      } catch (_) {}
+    }
+
+    if (!resolvedBno) {
+      alert('未能获取该 SOOP 直播的场次编号，请确认主播当前正在直播');
+      return;
+    }
+
+    let catchData;
+    try {
+      const catchRes = await chrome.runtime.sendMessage({
+        action: 'GET_SOOP_REPLAY',
+        payload: { bjId: resolvedBj, broadNo: resolvedBno }
+      });
+      if (!catchRes?.success || !catchRes.data) {
+        throw new Error(catchRes?.error || '该直播暂无 Catch 归档或尚未登录 SOOP');
+      }
+      catchData = catchRes.data;
+    } catch (err) {
+      alert('无法启动从头下载: ' + (err?.message || 'Catch 归档不可用'));
+      return;
+    }
+
+    try {
+      if (this.downloadQuickInput) this.downloadQuickInput.value = '';
+      if (Number(catchData.fileOrder) > 1) {
+        const startClock = String(catchData.fileStart || '').slice(11, 19);
+        this.showGlobalToast(
+          startClock
+            ? `直播已切至第 ${catchData.fileOrder} 段（${startClock} 起）`
+            : `直播已切至第 ${catchData.fileOrder} 段`
+        );
+      }
+      await this.archiveManager.startTask({
+        bjId: resolvedBj,
+        broadNo: resolvedBno,
+        streamer: resolvedStreamer,
+        title: resolvedTitle,
+        fileHandle,
+        initialCatch: catchData,
+        roomPassword: password
+      });
+    } catch (err) {
+      alert('启动下载失败: ' + (err?.message || '写入文件失败'));
+    }
+  }
+
+  renderDownloadTasks(tasks = []) {
+    if (this.downloadBadge) {
+      const activeCount = tasks.filter((t) => t.status !== 'completed').length;
+      if (activeCount > 0) {
+        this.downloadBadge.textContent = String(activeCount);
+        this.downloadBadge.style.display = 'inline-flex';
+      } else {
+        this.downloadBadge.style.display = 'none';
+      }
+    }
+
+    if (!this.downloadListEl) return;
+    if (!tasks.length) {
+      this.downloadListEl.innerHTML = '<div class="dl-empty">暂无任务</div>';
+      return;
+    }
+
+    const emptyEl = this.downloadListEl.querySelector('.dl-empty');
+    if (emptyEl) emptyEl.remove();
+
+    const statusLabels = {
+      catching: '追赶中',
+      tailing: '追录中',
+      reconnecting: '重连中',
+      paused: '已暂停',
+      completed: '已完成',
+      error: '失败'
+    };
+
+    const escapeHtml = (str) => String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+    const existingNodes = new Map();
+    this.downloadListEl.querySelectorAll('.dl-task-item[data-task-id]').forEach((el) => {
+      existingNodes.set(el.dataset.taskId, el);
+    });
+
+    const activeIds = new Set(tasks.map((t) => t.id));
+    for (const [id, node] of existingNodes.entries()) {
+      if (!activeIds.has(id)) {
+        node.remove();
+        existingNodes.delete(id);
+      }
+    }
+
+    tasks.forEach((task, index) => {
+      const label = statusLabels[task.status] || task.status;
+      const isRunning = task.status === 'catching' || task.status === 'tailing' || task.status === 'reconnecting';
+      const actionMode = isRunning ? 'running' : (task.status === 'paused' || task.status === 'error') ? 'paused' : 'done';
+      const durText = task.totalDuration > 0 && task.status === 'catching'
+        ? `${formatArchiveDuration(task.duration)} / ${formatArchiveDuration(task.totalDuration)}`
+        : formatArchiveDuration(task.duration);
+      const sizeText = formatArchiveBytes(task.bytesWritten);
+      const speedText = isRunning && task.speedBps > 0 ? ` · ${formatArchiveBytes(task.speedBps)}/s` : '';
+      const startFo = Number(task.startFileOrder || task.fileOrder || 1);
+      const startClock = String(task.startFileStart || task.fileStart || '').slice(11, 19);
+      const partPrefix = (task.mode !== 'vod_clip' && startFo > 1)
+        ? `P${startFo}${startClock ? `(${startClock}起)` : ''} · `
+        : '';
+      const metaText = task.status === 'error' && task.error
+        ? `${partPrefix}${label} · ${task.error}`
+        : `${partPrefix}${label} · ${durText} · ${sizeText}${speedText}`;
+
+      let pct = 0;
+      if (task.status === 'completed' || task.status === 'tailing') {
+        pct = 100;
+      } else if (task.totalSegments > 0) {
+        pct = Math.min(100, Math.round((task.segmentCount / task.totalSegments) * 100));
+      } else if (task.totalDuration > 0) {
+        pct = Math.min(100, Math.round((task.duration / task.totalDuration) * 100));
+      }
+
+      const barClass = task.status === 'tailing' || task.status === 'completed'
+        ? 'is-tailing'
+        : task.status === 'reconnecting'
+          ? 'is-reconnecting'
+          : task.status === 'error'
+            ? 'is-error'
+            : '';
+
+      const heading = `${task.streamer || task.bjId}${task.title ? ` · ${task.title}` : ''}`;
+
+      let itemEl = existingNodes.get(task.id);
+      if (!itemEl) {
+        itemEl = document.createElement('div');
+        itemEl.className = 'dl-task-item';
+        itemEl.dataset.taskId = task.id;
+        itemEl.innerHTML = `
+          <div class="dl-task-head"></div>
+          <div class="dl-task-meta"></div>
+          <div class="dl-progress-track"><div class="dl-progress-fill"></div></div>
+          <div class="dl-task-actions"></div>
+        `;
+        this.downloadListEl.appendChild(itemEl);
+      }
+
+      const headEl = itemEl.querySelector('.dl-task-head');
+      if (headEl && headEl.textContent !== heading) {
+        headEl.textContent = heading;
+        headEl.title = heading;
+      }
+
+      const metaEl = itemEl.querySelector('.dl-task-meta');
+      if (metaEl) {
+        metaEl.textContent = metaText;
+        metaEl.classList.toggle('is-error', task.status === 'error');
+      }
+
+      const fillEl = itemEl.querySelector('.dl-progress-fill');
+      if (fillEl) {
+        fillEl.style.width = `${pct}%`;
+        fillEl.className = `dl-progress-fill${barClass ? ' ' + barClass : ''}`;
+      }
+
+      // Only rebuild action buttons when mode transitions so clicks on 暂停/完成保存/继续 are never interrupted.
+      if (itemEl.dataset.actionMode !== actionMode) {
+        itemEl.dataset.actionMode = actionMode;
+        const actionsEl = itemEl.querySelector('.dl-task-actions');
+        if (actionsEl) {
+          const safeId = escapeHtml(task.id);
+          if (actionMode === 'running') {
+            actionsEl.innerHTML = `
+              <button class="btn-secondary" data-dl-action="pause" data-dl-id="${safeId}">暂停</button>
+              <button class="btn-primary" data-dl-action="finish" data-dl-id="${safeId}">完成保存</button>
+            `;
+          } else if (actionMode === 'paused') {
+            actionsEl.innerHTML = `
+              <button class="btn-primary" data-dl-action="resume" data-dl-id="${safeId}">继续</button>
+              <button class="btn-subtle" data-dl-action="remove" data-dl-id="${safeId}">删除</button>
+            `;
+          } else {
+            actionsEl.innerHTML = `
+              <button class="btn-subtle" data-dl-action="remove" data-dl-id="${safeId}">移除</button>
+            `;
+          }
+        }
+      }
+
+      // Maintain order without detaching existing nodes unnecessarily.
+      const currentChild = this.downloadListEl.children[index];
+      if (currentChild !== itemEl) {
+        this.downloadListEl.insertBefore(itemEl, currentChild || null);
+      }
+    });
+  }
+
+  escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  initVodBrowserModal() {
+    this.vodBrowserModal = document.getElementById('modal-vod-browser');
+    this.vodBrowserTitle = document.getElementById('vod-browser-title');
+    this.vodBrowserTabs = document.getElementById('vod-browser-tabs');
+    this.vodSearchInput = document.getElementById('vod-search-input');
+    this.vodBrowserList = document.getElementById('vod-browser-list');
+    this.vodBrowserFooter = document.getElementById('vod-browser-footer');
+    this.btnVodLoadMore = document.getElementById('btn-vod-load-more');
+    this.vodBrowserState = {
+      platform: 'soop',
+      bjId: '',
+      streamer: '',
+      tab: 'review',
+      keyword: '',
+      page: 1,
+      cursor: '',
+      items: [],
+      hasMore: false,
+      loading: false,
+      requestSeq: 0
+    };
+
+    if (!this.vodBrowserModal) return;
+
+    document.getElementById('btn-close-vod-browser')?.addEventListener('click', () => this.closeVodBrowser());
+    this.vodBrowserModal.addEventListener('click', (e) => {
+      if (e.target === this.vodBrowserModal) this.closeVodBrowser();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.vodBrowserModal && this.vodBrowserModal.style.display !== 'none') {
+        this.closeVodBrowser();
+      }
+    });
+
+    this.vodBrowserTabs?.addEventListener('click', (e) => {
+      const btn = e.target?.closest?.('[data-vod-tab]');
+      if (!btn) return;
+      const nextTab = btn.dataset.vodTab;
+      if (nextTab === this.vodBrowserState.tab) return;
+      this.vodBrowserState.tab = nextTab;
+      this.vodBrowserTabs.querySelectorAll('.vod-tab-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.vodTab === nextTab);
+      });
+      this.loadVodBrowserPage(false);
+    });
+
+    const triggerSearch = () => {
+      this.vodBrowserState.keyword = this.vodSearchInput?.value?.trim() || '';
+      this.loadVodBrowserPage(false);
+    };
+    document.getElementById('btn-vod-search')?.addEventListener('click', triggerSearch);
+    this.vodSearchInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') triggerSearch();
+    });
+
+    this.btnVodLoadMore?.addEventListener('click', () => {
+      if (!this.vodBrowserState.loading && this.vodBrowserState.hasMore) {
+        this.loadVodBrowserPage(true);
+      }
+    });
+
+    this.vodBrowserList?.addEventListener('click', (e) => {
+      const dlBtn = e.target?.closest?.('[data-vod-dl-idx]');
+      if (dlBtn) {
+        e.stopPropagation();
+        const idx = parseInt(dlBtn.dataset.vodDlIdx, 10);
+        const item = this.vodBrowserState.items[idx];
+        if (item) this.downloadVodItemDirect(item);
+        return;
+      }
+      const card = e.target?.closest?.('.vod-card');
+      if (!card) return;
+      const idx = parseInt(card.dataset.vodIdx, 10);
+      const item = this.vodBrowserState.items[idx];
+      if (item) this.playVodFromBrowser(item);
+    });
+  }
+
+  openVodBrowser(item) {
+    if (!this.vodBrowserModal || !item?.channelId) return;
+    this.vodBrowserState.platform = item.platform === 'chzzk' ? 'chzzk' : 'soop';
+    this.vodBrowserState.bjId = String(item.channelId);
+    this.vodBrowserState.streamer = String(item.streamer || item.channelId);
+    this.vodBrowserState.tab = 'review';
+    this.vodBrowserState.keyword = '';
+    this.vodBrowserState.page = 1;
+    this.vodBrowserState.cursor = '';
+    this.vodBrowserState.items = [];
+    this.vodBrowserState.hasMore = false;
+
+    if (this.vodBrowserTitle) {
+      this.vodBrowserTitle.textContent = `${this.vodBrowserState.streamer} · 录像与切片`;
+    }
+    if (this.vodSearchInput) this.vodSearchInput.value = '';
+    const isChzzk = this.vodBrowserState.platform === 'chzzk';
+    this.vodBrowserTabs?.querySelectorAll('.vod-tab-btn').forEach((b) => {
+      if (b.dataset.vodTab === 'catch') {
+        b.style.display = isChzzk ? 'none' : '';
+      }
+      b.classList.toggle('active', b.dataset.vodTab === 'review');
+    });
+
+    this.vodBrowserModal.style.display = 'flex';
+    this.loadVodBrowserPage(false);
+  }
+
+  closeVodBrowser() {
+    if (this.vodBrowserModal) {
+      this.vodBrowserModal.style.display = 'none';
+    }
+  }
+
+  async loadVodBrowserPage(append = false) {
+    const st = this.vodBrowserState;
+    if (!st.bjId) return;
+    const seq = ++st.requestSeq;
+    st.loading = true;
+    const nextPage = append ? st.page + 1 : 1;
+
+    if (!append) {
+      st.items = [];
+      st.hasMore = false;
+      st.cursor = '';
+      if (this.vodBrowserList) {
+        this.vodBrowserList.innerHTML = '<div class="vod-empty">加载中...</div>';
+      }
+      if (this.vodBrowserFooter) this.vodBrowserFooter.style.display = 'none';
+    } else if (this.btnVodLoadMore) {
+      this.btnVodLoadMore.disabled = true;
+      this.btnVodLoadMore.textContent = '加载中...';
+    }
+
+    try {
+      const res = await chrome.runtime.sendMessage({
+        action: 'GET_CHANNEL_VODS',
+        payload: {
+          platform: st.platform,
+          channelId: st.bjId,
+          bjId: st.bjId,
+          streamer: st.streamer,
+          tab: st.tab,
+          keyword: st.keyword,
+          page: nextPage,
+          perPage: 20,
+          cursor: append ? st.cursor : ''
+        }
+      });
+      if (st.requestSeq !== seq) return;
+      if (!res?.success || !res.data) {
+        throw new Error(res?.error || '获取列表失败');
+      }
+      const incoming = Array.isArray(res.data.items) ? res.data.items : [];
+      st.page = nextPage;
+      st.cursor = String(res.data.nextCursor || '');
+      st.items = append ? [...st.items, ...incoming] : incoming;
+      st.hasMore = Boolean(res.data.hasMore);
+      this.renderVodBrowserList();
+    } catch (err) {
+      if (st.requestSeq !== seq) return;
+      if (!append && this.vodBrowserList) {
+        this.vodBrowserList.innerHTML = `<div class="vod-empty">加载失败: ${this.escapeHtml(err?.message || '网络异常')}</div>`;
+      } else {
+        this.showGlobalToast('加载更多失败: ' + (err?.message || '网络异常'));
+      }
+    } finally {
+      if (st.requestSeq === seq) {
+        st.loading = false;
+        if (this.btnVodLoadMore) {
+          this.btnVodLoadMore.disabled = false;
+          this.btnVodLoadMore.textContent = '加载更多';
+        }
+      }
+    }
+  }
+
+  renderVodBrowserList() {
+    if (!this.vodBrowserList) return;
+    const items = this.vodBrowserState.items;
+    if (!items.length) {
+      this.vodBrowserList.innerHTML = '<div class="vod-empty">暂无内容</div>';
+      if (this.vodBrowserFooter) this.vodBrowserFooter.style.display = 'none';
+      return;
+    }
+
+    const typeLabel = (ft) => {
+      const t = String(ft || '').toUpperCase();
+      if (t === 'CATCH' || t === 'CATCHSTORY') return 'Catch';
+      if (t === 'CLIP') return '切片';
+      return '录像';
+    };
+
+    this.vodBrowserList.innerHTML = items.map((item, idx) => {
+      const thumbHtml = item.thumbnail
+        ? `<img src="${this.escapeHtml(item.thumbnail)}" alt="" loading="lazy" />`
+        : '';
+      const durText = item.durationSec > 0 ? formatVodTime(item.durationSec) : '';
+      return `
+        <div class="vod-card" data-vod-idx="${idx}">
+          <div class="vod-thumb-wrap">
+            ${thumbHtml}
+            ${durText ? `<span class="vod-dur-badge">${durText}</span>` : ''}
+          </div>
+          <div class="vod-card-info">
+            <div class="vod-card-title">${this.escapeHtml(item.title || `VOD #${item.titleNo}`)}</div>
+            <div class="vod-card-meta">
+              <span>${typeLabel(item.fileType)}</span>
+              ${item.regDate ? `<span>${this.escapeHtml(item.regDate)}</span>` : ''}
+            </div>
+          </div>
+          <button type="button" class="btn-secondary vod-card-dl-btn" data-vod-dl-idx="${idx}" title="一键下载">下载</button>
+        </div>
+      `;
+    }).join('');
+
+    if (this.vodBrowserFooter) {
+      this.vodBrowserFooter.style.display = this.vodBrowserState.hasMore ? 'flex' : 'none';
+    }
+  }
+
+  async downloadVodItemDirect(item) {
+    if (!item?.url || !this.archiveManager) return;
+    if (typeof window.showSaveFilePicker !== 'function') {
+      alert('当前浏览器不支持 File System Access API，无法直接写入文件');
+      return;
+    }
+
+    const platform = item.platform || (String(item.url).includes('chzzk.naver.com') ? 'chzzk' : 'soop');
+    const isTs = platform === 'chzzk';
+    const suggestedName = buildVodClipFilename({
+      bjId: item.streamer || item.bjId || this.vodBrowserState?.streamer || platform,
+      titleNo: item.titleNo || 'vod',
+      title: item.title || 'video',
+      ext: isTs ? 'ts' : 'mp4',
+      isFull: true
+    });
+
+    // Must run synchronously inside user click gesture before async stream resolution
+    let fileHandle;
+    try {
+      fileHandle = await window.showSaveFilePicker({
+        suggestedName,
+        types: isTs
+          ? [{ description: 'TS 视频 (无损)', accept: { 'video/mp2t': ['.ts'] } }]
+          : [{ description: 'MP4 视频', accept: { 'video/mp4': ['.mp4'] } }]
+      });
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      alert('打开保存对话框失败: ' + (err?.message || '未知错误'));
+      return;
+    }
+
+    this.closeVodBrowser();
+    this.openDownloadPanel();
+    this.showGlobalToast('正在解析视频流...');
+
+    try {
+      const res = await chrome.runtime.sendMessage({
+        action: 'RESOLVE_STREAM',
+        payload: { input: item.url, options: {} }
+      });
+      if (!res?.success || !res.data?.streamUrl) {
+        throw new Error(res?.error || '无法解析视频流地址');
+      }
+      const d = res.data;
+      const manifestUrl = d.streamUrl || d.vodParts?.[0]?.url;
+      await this.archiveManager.startVodClipTask({
+        titleNo: d.titleNo || item.titleNo || '',
+        bjId: d.channelId || item.bjId || '',
+        streamer: d.streamer || item.streamer || (isTs ? 'Chzzk' : 'SOOP'),
+        title: d.title || item.title || `VOD #${d.titleNo || item.titleNo}`,
+        manifestUrl,
+        quality: 'best',
+        startSec: 0,
+        endSec: Infinity,
+        isFull: true,
+        fileHandle
+      });
+    } catch (err) {
+      alert('一键下载失败: ' + (err?.message || '网络异常'));
+    }
+  }
+
+  initVodKeyboardControls() {
+    this.focusedSlotId = null;
+    const grid = document.getElementById('viewport-grid');
+    grid?.addEventListener('pointerdown', (e) => {
+      const slotEl = e.target?.closest?.('.stream-slot');
+      if (slotEl) {
+        const id = parseInt(slotEl.dataset.slotId, 10);
+        if (!isNaN(id)) this.focusedSlotId = id;
+      }
+    }, true);
+
+    const getFocusedVodSlot = () => {
+      const fsSlotEl = document.fullscreenElement?.closest?.('.stream-slot') ||
+        (document.fullscreenElement?.classList?.contains?.('stream-slot') ? document.fullscreenElement : null);
+      if (fsSlotEl) {
+        const fsId = parseInt(fsSlotEl.dataset.slotId, 10);
+        const fsSlot = this.slotManager?.slots?.get(fsId);
+        if (fsSlot?.isVodMode) return fsSlot;
+      }
+      if (this.focusedSlotId != null) {
+        const s = this.slotManager?.slots?.get(this.focusedSlotId);
+        if (s?.isVodMode) return s;
+      }
+      for (const s of this.slotManager?.slots?.values() || []) {
+        if (s.isVodMode) return s;
+      }
+      return null;
+    };
+
+    const isEditableTarget = (el) => {
+      if (!el) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+    };
+
+    const isAnyModalOpen = () => {
+      for (const id of ['modal-vod-browser', 'modal-preferences', 'modal-room-password', 'modal-long-image']) {
+        const el = document.getElementById(id);
+        if (el && el.style.display !== 'none' && el.style.display !== '') return true;
+      }
+      return false;
+    };
+
+    const keyState = {
+      rightDown: false,
+      rightSlot: null,
+      rightHoldTimer: null,
+      fastForwardActive: false,
+      leftDown: false,
+      leftSlot: null,
+      leftHoldTimer: null,
+      rewindInterval: null,
+      rewindActive: false,
+      rewindTotal: 0
+    };
+
+    const releaseRight = (triggerShortTap) => {
+      if (!keyState.rightDown) return;
+      const slot = keyState.rightSlot;
+      const wasFf = keyState.fastForwardActive;
+      if (keyState.rightHoldTimer) clearTimeout(keyState.rightHoldTimer);
+      keyState.rightDown = false;
+      keyState.rightSlot = null;
+      keyState.rightHoldTimer = null;
+      keyState.fastForwardActive = false;
+
+      if (!slot || !slot.isVodMode) return;
+      if (wasFf) {
+        if (slot.video) slot.video.playbackRate = slot.vodPlaybackRate || 1.0;
+        slot.hideVodKeyHud();
+      } else if (triggerShortTap) {
+        slot.seekByVodDelta(10);
+      }
+    };
+
+    const releaseLeft = (triggerShortTap) => {
+      if (!keyState.leftDown) return;
+      const slot = keyState.leftSlot;
+      const wasRew = keyState.rewindActive;
+      if (keyState.leftHoldTimer) clearTimeout(keyState.leftHoldTimer);
+      if (keyState.rewindInterval) clearInterval(keyState.rewindInterval);
+      keyState.leftDown = false;
+      keyState.leftSlot = null;
+      keyState.leftHoldTimer = null;
+      keyState.rewindInterval = null;
+      keyState.rewindActive = false;
+      keyState.rewindTotal = 0;
+
+      if (!slot || !slot.isVodMode) return;
+      if (wasRew) {
+        setTimeout(() => slot.hideVodKeyHud(), 450);
+      } else if (triggerShortTap) {
+        slot.seekByVodDelta(-10);
+      }
+    };
+
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEditableTarget(document.activeElement) || isEditableTarget(e.target) || isAnyModalOpen()) return;
+      if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.code !== 'Space') return;
+
+      const slot = getFocusedVodSlot();
+      if (!slot) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (!e.repeat) slot.toggleVodPlayPause();
+        return;
+      }
+
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        if (e.repeat || keyState.rightDown) return;
+        keyState.rightDown = true;
+        keyState.rightSlot = slot;
+        keyState.fastForwardActive = false;
+        keyState.rightHoldTimer = setTimeout(() => {
+          if (!keyState.rightDown || !slot.isVodMode || !slot.video) return;
+          keyState.fastForwardActive = true;
+          const tempRate = (slot.vodPlaybackRate || 1.0) >= 2.0 ? 3.0 : 2.0;
+          slot.video.playbackRate = tempRate;
+          if (slot.video.paused) slot.video.play().catch(() => {});
+          slot.showVodKeyHud(`${tempRate.toFixed(1)}x »`, { sticky: true });
+        }, 280);
+        return;
+      }
+
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        if (e.repeat || keyState.leftDown) return;
+        keyState.leftDown = true;
+        keyState.leftSlot = slot;
+        keyState.rewindActive = false;
+        keyState.rewindTotal = 0;
+        keyState.leftHoldTimer = setTimeout(() => {
+          if (!keyState.leftDown || !slot.isVodMode) return;
+          keyState.rewindActive = true;
+          const stepBack = () => {
+            if (!keyState.leftDown || !slot.isVodMode) return;
+            keyState.rewindTotal -= 10;
+            slot.seekByVodDelta(-10, { silentHud: true });
+            slot.showVodKeyHud(`${keyState.rewindTotal}s «`, { sticky: true });
+          };
+          stepBack();
+          keyState.rewindInterval = setInterval(stepBack, 220);
+        }, 280);
+      }
+    });
+
+    document.addEventListener('keyup', (e) => {
+      if (e.key === 'ArrowRight') releaseRight(true);
+      else if (e.key === 'ArrowLeft') releaseLeft(true);
+    });
+
+    window.addEventListener('blur', () => {
+      releaseRight(false);
+      releaseLeft(false);
+    });
+  }
+
+  async playVodFromBrowser(item) {
+    this.closeVodBrowser();
+    let slot = this.slotManager.findAvailableSlot();
+    if (!slot) {
+      slot = this.slotManager.createSlot();
+    }
+    slot.showLoading(`正在载入 ${item.streamer || this.vodBrowserState.streamer} 录像...`);
+    try {
+      const res = await chrome.runtime.sendMessage({
+        action: 'RESOLVE_STREAM',
+        payload: { input: item.url, options: {} }
+      });
+      if (res?.success && res.data?.streamUrl) {
+        await slot.loadStream(res.data);
+      } else {
+        slot.showLoading(`解析失败: ${res?.error || '录像不可用'}`);
+      }
+    } catch (err) {
+      slot.showLoading(`解析异常: ${err?.message || '网络错误'}`);
+    }
+  }
+
+  initVodTimelinePanel() {
+    this.vodTimelinePanel = document.getElementById('vod-timeline-panel');
+    this.vodPanelToolbar = document.getElementById('vod-panel-toolbar');
+    this.vodTimelineList = document.getElementById('vod-timeline-list');
+    this.vodTimelineSlot = null;
+    this.vodTimelineTab = 'timestamps';
+    this.vodSubSearchKeyword = '';
+    this.vodSubPage = 1;
+    this.vodSubActiveIdx = -1;
+    this.vodPovQuery = '';
+    this.vodPovPlatform = 'auto';
+    this.vodPovBusyId = '';
+
+    if (!this.vodTimelinePanel) return;
+
+    document.getElementById('btn-close-vod-timeline')?.addEventListener('click', () => {
+      this.closeVodTimelinePanel();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.vodTimelinePanel && this.vodTimelinePanel.style.display !== 'none') {
+        this.closeVodTimelinePanel();
+      }
+    });
+
+    this.vodTimelinePanel.querySelector('.vod-timeline-tabs')?.addEventListener('click', (e) => {
+      const btn = e.target?.closest?.('[data-tl-tab]');
+      if (!btn) return;
+      this.vodTimelineTab = btn.dataset.tlTab;
+      this.vodTimelinePanel.querySelectorAll('.vod-tl-tab').forEach((b) => {
+        b.classList.toggle('active', b.dataset.tlTab === this.vodTimelineTab);
+      });
+      this.renderVodPanelToolbar();
+      this.renderVodTimelineList();
+    });
+
+    this.vodTimelineList?.addEventListener('click', (e) => {
+      const slot = this.vodTimelineSlot;
+      if (!slot || !slot.isVodMode) return;
+
+      const clipBtn = e.target?.closest?.('[data-tl-clip]');
+      if (clipBtn) {
+        e.stopPropagation();
+        const sec = parseFloat(clipBtn.dataset.sec);
+        if (!isNaN(sec)) {
+          slot.setVodClipPoint(clipBtn.dataset.tlClip, sec);
+        }
+        return;
+      }
+
+      const openClipBtn = e.target?.closest?.('[data-open-clip-url]');
+      if (openClipBtn) {
+        e.stopPropagation();
+        this.playVodFromBrowser({
+          url: openClipBtn.dataset.openClipUrl,
+          streamer: slot.currentStreamData?.streamer || ''
+        });
+        return;
+      }
+
+      const dlClipBtn = e.target?.closest?.('[data-dl-clip-url]');
+      if (dlClipBtn) {
+        e.stopPropagation();
+        this.downloadVodItemDirect({
+          url: dlClipBtn.dataset.dlClipUrl,
+          title: dlClipBtn.dataset.dlClipTitle || 'clip',
+          titleNo: dlClipBtn.dataset.dlClipId || 'clip',
+          platform: dlClipBtn.dataset.dlClipPlatform || slot.currentStreamData?.platform || 'soop',
+          streamer: slot.currentStreamData?.streamer || ''
+        });
+        return;
+      }
+
+      const povBtn = e.target?.closest?.('[data-pov-bj]');
+      if (povBtn) {
+        e.stopPropagation();
+        this.openStreamerVodAtCurrentTime(slot, {
+          platform: povBtn.dataset.povPlatform || 'auto',
+          bjId: povBtn.dataset.povBj,
+          streamerQuery: povBtn.dataset.povNick || povBtn.dataset.povBj,
+          targetMode: povBtn.dataset.povMode || 'new'
+        });
+        return;
+      }
+
+      const pageBtn = e.target?.closest?.('[data-sub-page]');
+      if (pageBtn) {
+        e.stopPropagation();
+        const nextP = parseInt(pageBtn.dataset.subPage, 10);
+        if (!isNaN(nextP) && nextP >= 1) {
+          this.vodSubPage = nextP;
+          if (slot.vodCtrl) slot.vodCtrl.fullSubsAutoSync = false;
+          const chk = document.getElementById('vod-sub-autosync');
+          if (chk) chk.checked = false;
+          this.renderVodTimelineList();
+        }
+        return;
+      }
+
+      const inlineBtn = e.target?.closest?.('.vod-inline-ts');
+      if (inlineBtn) {
+        e.stopPropagation();
+        const sec = parseFloat(inlineBtn.dataset.sec);
+        if (!isNaN(sec)) slot.seekToGlobalVodTime(sec);
+        return;
+      }
+
+      const seekRow = e.target?.closest?.('.vod-ts-item, .vod-sub-row, .vod-clip-card');
+      if (seekRow) {
+        const sec = parseFloat(seekRow.dataset.sec);
+        if (!isNaN(sec)) slot.seekToGlobalVodTime(sec);
+      }
+    });
+  }
+
+  toggleVodTimelinePanel(slot) {
+    if (!this.vodTimelinePanel || !slot?.isVodMode) return;
+    const isOpen = this.vodTimelinePanel.style.display !== 'none';
+    if (isOpen && this.vodTimelineSlot === slot) {
+      this.closeVodTimelinePanel();
+      return;
+    }
+    if (this.downloadPanel) this.downloadPanel.style.display = 'none';
+    this.closeSyncPanel();
+    this.vodTimelineSlot = slot;
+    this.vodSubActiveIdx = -1;
+    this.vodSubPage = 1;
+    this.vodTimelinePanel.style.display = 'flex';
+    this.renderVodTimelinePanel();
+  }
+
+  closeVodTimelinePanel() {
+    if (this.vodTimelinePanel) {
+      this.vodTimelinePanel.style.display = 'none';
+    }
+    this.vodTimelineSlot = null;
+  }
+
+  closeVodTimelineIfSlot(slot) {
+    if (this.vodTimelineSlot === slot) {
+      this.closeVodTimelinePanel();
+    }
+  }
+
+  refreshVodTimelineIfSlot(slot) {
+    if (this.vodTimelineSlot === slot && this.vodTimelinePanel && this.vodTimelinePanel.style.display !== 'none') {
+      this.renderVodTimelinePanel();
+    }
+  }
+
+  renderVodTimelinePanel() {
+    const slot = this.vodTimelineSlot;
+    const isChzzk = slot?.currentStreamData?.platform === 'chzzk';
+    const subTabBtn = this.vodTimelinePanel?.querySelector('[data-tl-tab="subtitles"]');
+    if (subTabBtn) {
+      subTabBtn.style.display = isChzzk ? 'none' : '';
+    }
+    if (isChzzk && this.vodTimelineTab === 'subtitles') {
+      this.vodTimelineTab = 'timestamps';
+      this.vodTimelinePanel?.querySelectorAll('.vod-tl-tab').forEach((b) => {
+        b.classList.toggle('active', b.dataset.tlTab === 'timestamps');
+      });
+    }
+    this.renderVodPanelToolbar();
+    this.renderVodTimelineList();
+  }
+
+  getFilteredVodSubtitles(slot) {
+    const ctrl = slot?.vodCtrl;
+    if (!ctrl) return [];
+    const lang = ctrl.fullSubsLang;
+    const raw = ctrl.fullSubsByLang.get(lang) || [];
+    const kw = (this.vodSubSearchKeyword || '').trim().toLowerCase();
+    const cache = this._vodSubFilterCache;
+    if (cache && cache.slot === slot && cache.lang === lang && cache.kw === kw && cache.rawRef === raw) {
+      return cache.list;
+    }
+    const list = kw ? raw.filter((s) => String(s.msg || '').toLowerCase().includes(kw)) : raw;
+    this._vodSubFilterCache = { slot, lang, kw, rawRef: raw, list };
+    return list;
+  }
+
+  renderVodPanelToolbar() {
+    if (!this.vodPanelToolbar) return;
+    const slot = this.vodTimelineSlot;
+    if (!slot || !slot.isVodMode) {
+      this.vodPanelToolbar.style.display = 'none';
+      this.vodPanelToolbar.innerHTML = '';
+      return;
+    }
+
+    const tab = this.vodTimelineTab;
+    if (tab === 'timestamps' || tab === 'comments') {
+      this.vodPanelToolbar.style.display = 'none';
+      this.vodPanelToolbar.innerHTML = '';
+      return;
+    }
+
+    this.vodPanelToolbar.style.display = 'flex';
+
+    if (tab === 'subtitles') {
+      const ctrl = slot.vodCtrl;
+      const curLang = ctrl?.fullSubsLang || 'zh_CN';
+      const hasList = (ctrl?.fullSubsByLang?.get(curLang) || []).length > 0;
+      const langs = [
+        { code: 'zh_CN', label: '简体中文' },
+        { code: 'ko_KR', label: '한국어' },
+        { code: 'zh_TW', label: '繁體中文' },
+        { code: 'en_US', label: 'English' },
+        { code: 'ja_JP', label: '日本語' },
+        { code: 'th_TH', label: 'ภาษาไทย' }
+      ];
+      const statusText = ctrl?.isFetchingFullSubs
+        ? ctrl.fullSubsProgressText
+        : (hasList ? `共 ${ctrl.fullSubsByLang.get(curLang).length} 条` : (ctrl?.fullSubsProgressText || ''));
+
+      this.vodPanelToolbar.innerHTML = `
+        <div class="vod-tb-row">
+          <select id="vod-sub-lang">
+            ${langs.map((l) => `<option value="${l.code}"${l.code === curLang ? ' selected' : ''}>${l.label}</option>`).join('')}
+          </select>
+          <button type="button" class="btn-primary" id="btn-vod-sub-fetch"${ctrl?.isFetchingFullSubs ? ' disabled' : ''}>拉取全量</button>
+          <button type="button" class="btn-secondary" id="btn-vod-sub-srt"${hasList ? '' : ' disabled'}>导出 SRT</button>
+        </div>
+        <div class="vod-tb-row">
+          <input type="text" id="vod-sub-search" placeholder="搜索字幕..." value="${this.escapeHtml(this.vodSubSearchKeyword)}" spellcheck="false" autocomplete="off" />
+          <label class="sync-switch-item">
+            <span>自动跟随</span>
+            <span class="bili-switch">
+              <input type="checkbox" id="vod-sub-autosync"${ctrl?.fullSubsAutoSync !== false ? ' checked' : ''}>
+              <span class="bili-switch-slider"></span>
+            </span>
+          </label>
+        </div>
+        ${statusText ? `<div class="vod-tb-meta"><span id="vod-sub-status">${this.escapeHtml(statusText)}</span></div>` : ''}
+      `;
+
+      document.getElementById('vod-sub-lang')?.addEventListener('change', (e) => {
+        if (slot.vodCtrl) slot.vodCtrl.fullSubsLang = e.target.value;
+        this.vodSubPage = 1;
+        this.vodSubActiveIdx = -1;
+        this.renderVodTimelinePanel();
+      });
+      document.getElementById('btn-vod-sub-fetch')?.addEventListener('click', () => {
+        const lang = document.getElementById('vod-sub-lang')?.value || 'zh_CN';
+        slot.vodCtrl?.fetchFullSubtitles(lang, () => {
+          if (this.vodTimelineSlot === slot && this.vodTimelineTab === 'subtitles') {
+            const stEl = document.getElementById('vod-sub-status');
+            if (stEl && slot.vodCtrl.isFetchingFullSubs) {
+              stEl.textContent = slot.vodCtrl.fullSubsProgressText;
+            } else {
+              this.renderVodTimelinePanel();
+            }
+          }
+        });
+      });
+      document.getElementById('btn-vod-sub-srt')?.addEventListener('click', () => {
+        slot.vodCtrl?.downloadFullSubtitlesSrt(slot.vodCtrl.fullSubsLang);
+      });
+      document.getElementById('vod-sub-search')?.addEventListener('input', (e) => {
+        this.vodSubSearchKeyword = e.target.value || '';
+        this.vodSubPage = 1;
+        this.vodSubActiveIdx = -1;
+        this.renderVodTimelineList();
+      });
+      document.getElementById('vod-sub-autosync')?.addEventListener('change', (e) => {
+        if (slot.vodCtrl) slot.vodCtrl.fullSubsAutoSync = e.target.checked;
+      });
+      return;
+    }
+
+    if (tab === 'clips') {
+      const ctrl = slot.vodCtrl;
+      const count = ctrl?.clipMapItems?.length || 0;
+      this.vodPanelToolbar.innerHTML = `
+        <div class="vod-tb-row">
+          <button type="button" class="btn-primary" id="btn-vod-scan-clips"${ctrl?.isScanningClips ? ' disabled' : ''}>${ctrl?.isScanningClips ? '扫描中...' : '扫描切片'}</button>
+          <span class="vod-tb-meta" style="margin-left:auto;">${ctrl?.clipMapLoaded ? `共 ${count} 条` : ''}</span>
+        </div>
+      `;
+      document.getElementById('btn-vod-scan-clips')?.addEventListener('click', () => {
+        slot.vodCtrl?.scanClipMap(() => {
+          if (this.vodTimelineSlot === slot && this.vodTimelineTab === 'clips') {
+            this.renderVodTimelinePanel();
+          }
+        });
+      });
+      return;
+    }
+
+    if (tab === 'pov') {
+      const epochMs = slot.vodCtrl?.getActiveWallClockMs();
+      const timeStr = Number.isFinite(epochMs) ? formatShortWallClockTime(epochMs) : '--';
+      const defaultTimeInput = Number.isFinite(epochMs)
+        ? `${String(new Date(epochMs).getHours()).padStart(2, '0')}:${String(new Date(epochMs).getMinutes()).padStart(2, '0')}:${String(new Date(epochMs).getSeconds()).padStart(2, '0')}`
+        : '';
+      const curPlat = this.vodPovPlatform || 'auto';
+
+      this.vodPanelToolbar.innerHTML = `
+        <div class="vod-tb-meta">
+          <span id="vod-pov-clock">当前时刻：${this.escapeHtml(timeStr)}</span>
+          <button type="button" class="btn-secondary vod-tb-btn-xs" id="btn-vod-sync-all"${Number.isFinite(epochMs) ? '' : ' disabled'}>同步所有窗口</button>
+        </div>
+        <div class="vod-tb-row">
+          <input type="time" step="1" class="vod-tb-time-input" id="vod-manual-time" value="${defaultTimeInput}" />
+          <button type="button" class="btn-secondary" id="btn-vod-manual-jump"${Number.isFinite(epochMs) ? '' : ' disabled'}>跳转</button>
+          <div class="vod-sync-fine-group">
+            <button type="button" class="vod-clip-btn-sm" data-vod-nudge="-0.1">-0.1</button>
+            <button type="button" class="vod-clip-btn-sm" data-vod-nudge="-0.05">-0.05</button>
+            <button type="button" class="vod-clip-btn-sm" data-vod-nudge="0.05">+0.05</button>
+            <button type="button" class="vod-clip-btn-sm" data-vod-nudge="0.1">+0.1</button>
+          </div>
+        </div>
+        <div class="vod-tb-row">
+          <select id="vod-pov-platform" class="vod-pov-plat-select">
+            <option value="auto"${curPlat === 'auto' ? ' selected' : ''}>自动</option>
+            <option value="chzzk"${curPlat === 'chzzk' ? ' selected' : ''}>Chzzk</option>
+            <option value="soop"${curPlat === 'soop' ? ' selected' : ''}>SOOP</option>
+          </select>
+          <input type="text" id="vod-pov-input" placeholder="输入主播名称或 ID" value="${this.escapeHtml(this.vodPovQuery)}" spellcheck="false" autocomplete="off" />
+          <button type="button" class="btn-primary" id="btn-vod-pov-find">查找</button>
+        </div>
+      `;
+
+      document.getElementById('btn-vod-sync-all')?.addEventListener('click', () => {
+        this.syncAllVodSlotsToSlot(slot);
+      });
+      document.getElementById('btn-vod-manual-jump')?.addEventListener('click', () => {
+        const val = document.getElementById('vod-manual-time')?.value || '';
+        this.jumpSlotToWallClockInput(slot, val);
+      });
+      this.vodPanelToolbar.querySelectorAll('[data-vod-nudge]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const delta = parseFloat(btn.dataset.vodNudge);
+          if (!isNaN(delta) && slot.video) {
+            const maxT = Number.isFinite(slot.video.duration) && slot.video.duration > 0
+              ? Math.max(0, slot.video.duration - 0.1)
+              : Infinity;
+            slot.video.currentTime = Math.min(maxT, Math.max(0, (slot.video.currentTime || 0) + delta));
+            slot.updateVodProgressUI();
+            slot.vodCtrl?.tick();
+          }
+        });
+      });
+      document.getElementById('vod-pov-platform')?.addEventListener('change', (e) => {
+        this.vodPovPlatform = e.target.value || 'auto';
+      });
+      const runFind = () => {
+        const q = document.getElementById('vod-pov-input')?.value?.trim() || '';
+        const plat = document.getElementById('vod-pov-platform')?.value || 'auto';
+        this.vodPovQuery = q;
+        this.vodPovPlatform = plat;
+        if (!q) return;
+        this.openStreamerVodAtCurrentTime(slot, { platform: plat, streamerQuery: q, targetMode: 'new' });
+      };
+      document.getElementById('btn-vod-pov-find')?.addEventListener('click', runFind);
+      document.getElementById('vod-pov-input')?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') runFind();
+      });
+    }
+  }
+
+  renderVodTimelineList() {
+    if (!this.vodTimelineList) return;
+    const slot = this.vodTimelineSlot;
+    if (!slot || !slot.isVodMode) {
+      this.vodTimelineList.innerHTML = '<div class="vod-empty">暂无时间戳</div>';
+      return;
+    }
+
+    if (this.vodTimelineTab === 'timestamps') {
+      if (!slot.vodCommentsLoaded) {
+        this.vodTimelineList.innerHTML = '<div class="vod-empty">加载中...</div>';
+        return;
+      }
+      const list = slot.vodTimestamps || [];
+      if (!list.length) {
+        this.vodTimelineList.innerHTML = '<div class="vod-empty">暂无时间戳</div>';
+        return;
+      }
+      this.vodTimelineList.innerHTML = list.map((item) => `
+        <div class="vod-ts-item" data-sec="${item.seconds}">
+          <span class="vod-ts-time">${this.escapeHtml(item.timeText)}</span>
+          <span class="vod-ts-label">${this.escapeHtml(item.label)}</span>
+          <span class="vod-ts-clip-btns">
+            <button type="button" class="vod-clip-btn-sm" data-tl-clip="start" data-sec="${item.seconds}">起点</button>
+            <button type="button" class="vod-clip-btn-sm" data-tl-clip="end" data-sec="${item.seconds}">终点</button>
+          </span>
+        </div>
+      `).join('');
+      return;
+    }
+
+    if (this.vodTimelineTab === 'subtitles') {
+      const list = this.getFilteredVodSubtitles(slot);
+      if (!list.length) {
+        const msg = this.vodSubSearchKeyword.trim() ? '未找到匹配内容' : '暂无字幕';
+        this.vodTimelineList.innerHTML = `<div class="vod-empty">${msg}</div>`;
+        return;
+      }
+      const pageSize = 200;
+      const totalPages = Math.max(1, Math.ceil(list.length / pageSize));
+      this.vodSubPage = Math.max(1, Math.min(totalPages, this.vodSubPage));
+      const startIdx = (this.vodSubPage - 1) * pageSize;
+      const pageItems = list.slice(startIdx, startIdx + pageSize);
+
+      const rowsHtml = pageItems.map((s, idx) => {
+        const absIdx = startIdx + idx;
+        const activeCls = absIdx === this.vodSubActiveIdx ? ' active' : '';
+        return `
+          <div class="vod-sub-row${activeCls}" data-sub-idx="${absIdx}" data-sec="${s.absolutePos}">
+            <span class="vod-ts-time">${formatVodTime(s.absolutePos)}</span>
+            <span class="vod-ts-label">${this.escapeHtml(s.msg || '')}</span>
+          </div>
+        `;
+      }).join('');
+
+      const pagerHtml = totalPages > 1 ? `
+        <div class="vod-sub-pager">
+          <button type="button" class="vod-clip-btn-sm" data-sub-page="${this.vodSubPage - 1}"${this.vodSubPage <= 1 ? ' disabled' : ''}>上一页</button>
+          <span>${this.vodSubPage} / ${totalPages}</span>
+          <button type="button" class="vod-clip-btn-sm" data-sub-page="${this.vodSubPage + 1}"${this.vodSubPage >= totalPages ? ' disabled' : ''}>下一页</button>
+        </div>
+      ` : '';
+      this.vodTimelineList.innerHTML = rowsHtml + pagerHtml;
+      return;
+    }
+
+    if (this.vodTimelineTab === 'clips') {
+      const ctrl = slot.vodCtrl;
+      if (ctrl?.isScanningClips) {
+        this.vodTimelineList.innerHTML = '<div class="vod-empty">扫描中...</div>';
+        return;
+      }
+      const items = ctrl?.clipMapItems || [];
+      if (!items.length) {
+        this.vodTimelineList.innerHTML = '<div class="vod-empty">暂无关联切片</div>';
+        return;
+      }
+      const clipPlatform = slot.currentStreamData?.platform || 'soop';
+      this.vodTimelineList.innerHTML = items.map((it) => `
+        <div class="vod-clip-card" data-sec="${it.seconds}">
+          <span class="vod-ts-time">${formatVodTime(it.seconds)}</span>
+          <span class="vod-clip-kind${it.kind === 'CATCH' ? ' is-catch' : ''}">${it.kind === 'CATCH' ? 'Catch' : '切片'}</span>
+          <span class="vod-ts-label">${this.escapeHtml(it.title || '')}</span>
+          <span class="vod-ts-clip-btns">
+            <button type="button" class="vod-clip-btn-sm" data-open-clip-url="${this.escapeHtml(it.url)}">打开</button>
+            <button type="button" class="vod-clip-btn-sm" data-dl-clip-url="${this.escapeHtml(it.url)}" data-dl-clip-title="${this.escapeHtml(it.title || 'clip')}" data-dl-clip-id="${this.escapeHtml(it.titleNo || 'clip')}" data-dl-clip-platform="${clipPlatform}">下载</button>
+          </span>
+        </div>
+      `).join('');
+      return;
+    }
+
+    if (this.vodTimelineTab === 'pov') {
+      const curBj = String(slot.currentStreamData?.channelId || '').toLowerCase();
+      const curPlat = String(slot.currentStreamData?.platform || 'soop').toLowerCase();
+      const povFollows = (this.followings || []).filter(
+        (f) => f && (f.platform === 'soop' || f.platform === 'chzzk') && f.channelId &&
+          !(String(f.platform).toLowerCase() === curPlat && String(f.channelId).toLowerCase() === curBj)
+      );
+      if (!povFollows.length) {
+        this.vodTimelineList.innerHTML = '<div class="vod-empty">暂无已关注的 SOOP / Chzzk 主播</div>';
+        return;
+      }
+      this.vodTimelineList.innerHTML = povFollows.map((f) => {
+        const plat = String(f.platform || 'soop').toLowerCase();
+        const busy = this.vodPovBusyId === `${plat}:${f.channelId}`;
+        const safeId = this.escapeHtml(f.channelId);
+        const safeNick = this.escapeHtml(f.streamer || f.channelId);
+        const platLabel = plat === 'chzzk' ? 'CHZZK' : 'SOOP';
+        return `
+          <div class="vod-pov-row">
+            <span class="vod-pov-plat is-${plat}">${platLabel}</span>
+            <span class="vod-pov-name" title="${safeNick}">${safeNick}</span>
+            <span class="vod-pov-actions">
+              <button type="button" class="btn-secondary" data-pov-platform="${plat}" data-pov-bj="${safeId}" data-pov-nick="${safeNick}" data-pov-mode="new"${busy ? ' disabled' : ''}>${busy ? '查找中...' : '新窗口'}</button>
+              <button type="button" class="btn-subtle" data-pov-platform="${plat}" data-pov-bj="${safeId}" data-pov-nick="${safeNick}" data-pov-mode="current"${busy ? ' disabled' : ''}>当前窗口</button>
+            </span>
+          </div>
+        `;
+      }).join('');
+      return;
+    }
+
+    // Comments tab
+    if (!slot.vodCommentsLoaded) {
+      this.vodTimelineList.innerHTML = '<div class="vod-empty">加载中...</div>';
+      return;
+    }
+    const comments = slot.vodComments || [];
+    if (!comments.length) {
+      this.vodTimelineList.innerHTML = '<div class="vod-empty">暂无评论</div>';
+      return;
+    }
+
+    const linkifyTimestamps = (text) => {
+      const escaped = this.escapeHtml(text);
+      return escaped.replace(/(^|[\s[\]("'`•▷▶\-–—~·ㄴ])(\d{1,2}:\d{2}(?::\d{2})?)(?=$|[\s[\])"'`,.!?:;~·\-–—/]|[^\d:])/g, (m, prefix, token) => {
+        const sec = parseTimeInput(token);
+        if (sec === null) return m;
+        return `${prefix}<button type="button" class="vod-inline-ts" data-sec="${sec}">${token}</button>`;
+      });
+    };
+
+    const flat = [];
+    for (const c of comments) {
+      flat.push(c);
+      if (Array.isArray(c.replies)) {
+        for (const r of c.replies) {
+          flat.push({ ...r, author: `↳ ${r.author}` });
+        }
+      }
+    }
+
+    this.vodTimelineList.innerHTML = flat.map((c) => `
+      <div class="vod-comment-item">
+        <div class="vod-comment-head">
+          <span class="vod-comment-author">${this.escapeHtml(c.author || '')}</span>
+          <span class="vod-comment-date">${this.escapeHtml(String(c.regDate || '').slice(0, 16))}</span>
+        </div>
+        <div class="vod-comment-body">${linkifyTimestamps(c.comment || '')}</div>
+      </div>
+    `).join('');
+  }
+
+  onVodPlaybackTick(slot, globalSec) {
+    if (this.vodTimelineSlot !== slot || !this.vodTimelinePanel || this.vodTimelinePanel.style.display === 'none') {
+      return;
+    }
+    if (this.vodTimelineTab === 'pov') {
+      const clockEl = document.getElementById('vod-pov-clock');
+      const epochMs = slot.vodCtrl?.getActiveWallClockMs();
+      if (clockEl && Number.isFinite(epochMs)) {
+        const txt = `当前时刻：${formatShortWallClockTime(epochMs)}`;
+        if (clockEl.textContent !== txt) clockEl.textContent = txt;
+      }
+      return;
+    }
+    if (this.vodTimelineTab !== 'subtitles' || !slot.vodCtrl?.fullSubsAutoSync) return;
+
+    const list = this.getFilteredVodSubtitles(slot);
+    if (!list.length) return;
+    let found = -1;
+    let lo = 0;
+    let hi = list.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (list[mid].absolutePos <= globalSec) {
+        found = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (found < 0 || found === this.vodSubActiveIdx) return;
+    this.vodSubActiveIdx = found;
+
+    const pageSize = 200;
+    const targetPage = Math.floor(found / pageSize) + 1;
+    if (targetPage !== this.vodSubPage) {
+      this.vodSubPage = targetPage;
+      this.renderVodTimelineList();
+    } else {
+      this.vodTimelineList?.querySelectorAll('.vod-sub-row.active').forEach((el) => el.classList.remove('active'));
+      const row = this.vodTimelineList?.querySelector(`.vod-sub-row[data-sub-idx="${found}"]`);
+      if (row) {
+        row.classList.add('active');
+        row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
+    }
+  }
+
+  syncAllVodSlotsToSlot(sourceSlot) {
+    const targetEpochMs = sourceSlot?.vodCtrl?.getActiveWallClockMs();
+    if (!Number.isFinite(targetEpochMs)) {
+      this.showGlobalToast('当前录播缺少真实时间信息');
+      return;
+    }
+    const others = Array.from(this.slotManager.slots.values()).filter(
+      (s) => s !== sourceSlot && s.isVodMode && s.vodParts?.length > 0
+    );
+    if (!others.length) {
+      this.showGlobalToast('没有其他可同步的录播窗口');
+      return;
+    }
+    let synced = 0;
+    let outOfRange = 0;
+    for (const other of others) {
+      const pos = findVodPositionForEpochMs(other.vodParts, targetEpochMs);
+      if (pos.matched) {
+        other.seekToGlobalVodTime(pos.globalSeconds);
+        synced += 1;
+      } else {
+        outOfRange += 1;
+      }
+    }
+    if (synced > 0) {
+      this.showGlobalToast(
+        outOfRange > 0
+          ? `已同步 ${synced} 个录播窗口（${outOfRange} 个不在该时段）`
+          : `已同步 ${synced} 个录播窗口`
+      );
+    } else {
+      this.showGlobalToast('其他录播窗口均不在该时间段内');
+    }
+  }
+
+  jumpSlotToWallClockInput(slot, timeVal) {
+    if (!slot?.isVodMode || !timeVal) return;
+    const startMs = computeVodWallClockMs(slot.vodParts, 0, 0);
+    if (!Number.isFinite(startMs)) {
+      this.showGlobalToast('当前录播缺少真实时间信息');
+      return;
+    }
+    const parts = String(timeVal).split(':').map((n) => parseInt(n, 10));
+    if (parts.length < 2 || parts.some((n) => isNaN(n))) return;
+    const [h, m, s = 0] = parts;
+    const targetDate = new Date(startMs);
+    targetDate.setHours(h, m, s, 0);
+    if (targetDate.getTime() < startMs - 5000) {
+      targetDate.setDate(targetDate.getDate() + 1);
+    }
+    const pos = findVodPositionForEpochMs(slot.vodParts, targetDate.getTime());
+    if (!pos.matched) {
+      this.showGlobalToast('输入时刻超出当前录播时间范围');
+      return;
+    }
+    slot.seekToGlobalVodTime(pos.globalSeconds);
+  }
+
+  async openStreamerVodAtCurrentTime(sourceSlot, { platform = 'auto', bjId = '', streamerQuery = '', targetMode = 'new' } = {}) {
+    const epochMs = sourceSlot?.vodCtrl?.getActiveWallClockMs();
+    if (!Number.isFinite(epochMs)) {
+      this.showGlobalToast('当前录播缺少真实时间信息');
+      return;
+    }
+    const reqPlatform = String(platform || 'auto').toLowerCase();
+    this.vodPovBusyId = `${reqPlatform}:${bjId || streamerQuery}`;
+    if (this.vodTimelineTab === 'pov') this.renderVodTimelineList();
+
+    try {
+      const res = await chrome.runtime.sendMessage({
+        action: 'FIND_VOD_BY_TIME',
+        payload: {
+          platform: reqPlatform,
+          bjId,
+          channelId: bjId,
+          streamerQuery,
+          targetEpochMs: epochMs
+        }
+      });
+      if (!res?.success || !res.data?.found) {
+        this.showGlobalToast(res?.data?.reason || '暂无同时间段录播');
+        return;
+      }
+      const match = res.data;
+      const targetSlot = targetMode === 'current'
+        ? sourceSlot
+        : (this.slotManager.findAvailableSlot() || this.slotManager.createSlot());
+      targetSlot.showLoading(`正在载入 ${match.streamer} 同时间段录播...`);
+      const resolved = await chrome.runtime.sendMessage({
+        action: 'RESOLVE_STREAM',
+        payload: {
+          input: match.url,
+          options: {
+            seekSeconds: match.platform === 'chzzk' ? match.seekSeconds : match.globalSeconds,
+            preferredPartIndex: match.partIndex,
+            preferredLocalSeek: match.seekSeconds
+          }
+        }
+      });
+      if (resolved?.success && resolved.data?.streamUrl) {
+        await targetSlot.loadStream({
+          ...resolved.data,
+          seekSeconds: match.globalSeconds,
+          preferredPartIndex: match.partIndex,
+          preferredLocalSeek: match.seekSeconds
+        });
+      } else {
+        targetSlot.showLoading(`载入失败: ${resolved?.error || '录播不可访问'}`);
+      }
+    } catch (err) {
+      this.showGlobalToast('查找失败: ' + (err?.message || '网络异常'));
+    } finally {
+      this.vodPovBusyId = '';
+      if (this.vodTimelineSlot === sourceSlot && this.vodTimelineTab === 'pov') {
+        this.renderVodTimelineList();
+      }
+    }
+  }
+
+  initMultiSyncManager() {
+    this.syncPanel = document.getElementById('sync-panel');
+    this.syncActiveDot = document.getElementById('sync-active-dot');
+    this.btnSyncAlign = document.getElementById('btn-sync-align');
+    this.btnSyncReset = document.getElementById('btn-sync-reset');
+    this.chkSyncPhaseLock = document.getElementById('sync-phase-lock');
+    this.chkSyncSmartMic = document.getElementById('sync-smart-mic');
+    this.syncSmartOpts = document.getElementById('sync-smart-mic-opts');
+    this.syncSensitivity = document.getElementById('sync-sensitivity');
+    this.syncQuietGroup = document.getElementById('sync-quiet-group');
+    this.syncSlotList = document.getElementById('sync-slot-list');
+
+    this.multiSyncManager = new MultiSyncManager({
+      slotManager: this.slotManager,
+      onChange: (snap) => this.renderSyncPanel(snap)
+    });
+
+    const btnOpen = document.getElementById('btn-open-sync');
+    const btnClose = document.getElementById('btn-close-sync');
+
+    btnOpen?.addEventListener('click', () => {
+      if (!this.syncPanel) return;
+      const isHidden = this.syncPanel.style.display === 'none';
+      if (isHidden) {
+        this.closeVodTimelinePanel();
+        if (this.downloadPanel) this.downloadPanel.style.display = 'none';
+        this.syncPanel.style.display = 'flex';
+        this.multiSyncManager.attachAllActiveSlots();
+        this.renderSyncPanel(this.multiSyncManager.getSnapshot());
+      } else {
+        this.closeSyncPanel();
+      }
+    });
+
+    btnClose?.addEventListener('click', () => this.closeSyncPanel());
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.syncPanel && this.syncPanel.style.display !== 'none') {
+        this.closeSyncPanel();
+      }
+    });
+
+    this.btnSyncAlign?.addEventListener('click', async () => {
+      const res = await this.multiSyncManager.alignAll();
+      if (res?.error) {
+        this.showGlobalToast(res.error);
+      } else if (res?.alignedCount > 0) {
+        const total = res.totalParticipants || res.alignedCount;
+        this.showGlobalToast(
+          res.alignedCount < total
+            ? `已对齐 ${res.alignedCount}/${total} 个窗口`
+            : `已对齐 ${res.alignedCount} 个窗口`
+        );
+      }
+    });
+
+    this.btnSyncReset?.addEventListener('click', () => {
+      this.multiSyncManager.resetAll();
+    });
+
+    this.chkSyncPhaseLock?.addEventListener('change', (e) => {
+      this.multiSyncManager.setPhaseLock(e.target.checked);
+    });
+
+    this.chkSyncSmartMic?.addEventListener('change', (e) => {
+      this.multiSyncManager.setSmartMic(e.target.checked);
+    });
+
+    this.syncSensitivity?.addEventListener('input', (e) => {
+      this.multiSyncManager.setSensitivity(e.target.value);
+    });
+
+    this.syncQuietGroup?.addEventListener('click', (e) => {
+      const btn = e.target?.closest?.('[data-quiet]');
+      if (!btn) return;
+      this.multiSyncManager.setQuietLevel(parseFloat(btn.dataset.quiet));
+    });
+
+    // Event delegation so live voice-dot updates never disturb open role <select>
+    this.syncSlotList?.addEventListener('change', (e) => {
+      const sel = e.target?.closest?.('.sync-role-select');
+      if (!sel) return;
+      const slotId = parseInt(sel.dataset.slotId, 10);
+      if (!isNaN(slotId)) {
+        this.multiSyncManager.setSlotRole(slotId, sel.value);
+      }
+    });
+
+    this.syncSlotList?.addEventListener('click', (e) => {
+      const btn = e.target?.closest?.('.sync-nudge-btn');
+      if (!btn || btn.disabled) return;
+      const slotId = parseInt(btn.dataset.slotId, 10);
+      const deltaMs = parseInt(btn.dataset.nudgeMs, 10);
+      if (!isNaN(slotId) && !isNaN(deltaMs)) {
+        this.multiSyncManager.nudgeSlot(slotId, deltaMs);
+      }
+    });
+  }
+
+  closeSyncPanel() {
+    if (this.syncPanel) {
+      this.syncPanel.style.display = 'none';
+    }
+  }
+
+  formatSyncOffset(row, hasSynced) {
+    if (row.role === 'ignore') return '--';
+    if (hasSynced && row.role !== 'master' && !row.locked) return '未匹配';
+    const d = Number(row.appliedDelaySec) || 0;
+    if (row.role === 'master' && Math.abs(d) < 0.005) return '基准';
+    if (!hasSynced && Math.abs(d) < 0.005) return '0ms';
+    if (Math.abs(d) < 0.005) return '0ms';
+    // Positive appliedDelaySec means delayed backward in time => displayed with '-'
+    const signedSec = -d;
+    if (Math.abs(signedSec) < 1) {
+      const ms = Math.round(signedSec * 1000);
+      return `${ms > 0 ? '+' : ''}${ms}ms`;
+    }
+    return `${signedSec > 0 ? '+' : ''}${signedSec.toFixed(2)}s`;
+  }
+
+  renderSyncPanel(snap) {
+    if (!snap) return;
+
+    if (this.syncActiveDot) {
+      this.syncActiveDot.style.display = snap.active ? 'inline-block' : 'none';
+    }
+    if (this.btnSyncAlign) {
+      this.btnSyncAlign.disabled = Boolean(snap.isAligning) || snap.rows.length < 2;
+      this.btnSyncAlign.textContent = snap.isAligning ? '测算中...' : '一键对齐';
+    }
+    if (this.chkSyncPhaseLock) {
+      this.chkSyncPhaseLock.checked = Boolean(snap.phaseLockEnabled);
+    }
+    if (this.chkSyncSmartMic) {
+      this.chkSyncSmartMic.checked = Boolean(snap.smartMicEnabled);
+    }
+    if (this.syncSmartOpts) {
+      this.syncSmartOpts.style.display = snap.smartMicEnabled ? 'flex' : 'none';
+    }
+    if (this.syncSensitivity && document.activeElement !== this.syncSensitivity) {
+      this.syncSensitivity.value = String(snap.sensitivity);
+    }
+    if (this.syncQuietGroup) {
+      this.syncQuietGroup.querySelectorAll('.sync-quiet-btn').forEach((b) => {
+        b.classList.toggle('active', Math.abs(parseFloat(b.dataset.quiet) - snap.quietLevel) < 0.01);
+      });
+    }
+
+    if (!this.syncSlotList) return;
+    if (snap.rows.length < 2) {
+      this.syncSlotList.innerHTML = '<div class="sync-empty">需至少打开 2 个窗口</div>';
+      return;
+    }
+
+    const emptyEl = this.syncSlotList.querySelector('.sync-empty');
+    if (emptyEl) emptyEl.remove();
+
+    const existing = new Map();
+    this.syncSlotList.querySelectorAll('.sync-slot-row[data-sync-slot-id]').forEach((el) => {
+      existing.set(parseInt(el.dataset.syncSlotId, 10), el);
+    });
+
+    const activeIds = new Set(snap.rows.map((r) => r.slotId));
+    for (const [id, node] of existing.entries()) {
+      if (!activeIds.has(id)) {
+        node.remove();
+        existing.delete(id);
+      }
+    }
+
+    snap.rows.forEach((row, index) => {
+      let rowEl = existing.get(row.slotId);
+      if (!rowEl) {
+        rowEl = document.createElement('div');
+        rowEl.className = 'sync-slot-row';
+        rowEl.dataset.syncSlotId = String(row.slotId);
+        rowEl.innerHTML = `
+          <span class="sync-voice-dot"></span>
+          <span class="sync-slot-name"></span>
+          <select class="sync-role-select" data-slot-id="${row.slotId}">
+            <option value="master">主声源</option>
+            <option value="unique">独麦</option>
+            <option value="mute">静音</option>
+            <option value="ignore">忽略</option>
+          </select>
+          <span class="sync-offset-text"></span>
+          <span class="sync-nudge-group">
+            <button type="button" class="sync-nudge-btn" data-slot-id="${row.slotId}" data-nudge-ms="-50" title="-50ms">-</button>
+            <button type="button" class="sync-nudge-btn" data-slot-id="${row.slotId}" data-nudge-ms="50" title="+50ms">+</button>
+          </span>
+        `;
+        this.syncSlotList.appendChild(rowEl);
+      }
+
+      const dotEl = rowEl.querySelector('.sync-voice-dot');
+      if (dotEl) {
+        const isLit = row.role === 'master' || (snap.smartMicEnabled && row.role === 'unique' && row.speaking);
+        dotEl.classList.toggle('speaking', Boolean(isLit));
+      }
+
+      const nameEl = rowEl.querySelector('.sync-slot-name');
+      const label = `#${row.slotId} ${row.streamer}`;
+      if (nameEl && nameEl.textContent !== label) {
+        nameEl.textContent = label;
+        nameEl.title = label;
+      }
+
+      const selEl = rowEl.querySelector('.sync-role-select');
+      if (selEl && document.activeElement !== selEl && selEl.value !== row.role) {
+        selEl.value = row.role;
+      }
+
+      const offsetEl = rowEl.querySelector('.sync-offset-text');
+      const offsetText = this.formatSyncOffset(row, snap.hasSynced);
+      if (offsetEl && offsetEl.textContent !== offsetText) {
+        offsetEl.textContent = offsetText;
+      }
+
+      const isIgnored = row.role === 'ignore';
+      rowEl.querySelectorAll('.sync-nudge-btn').forEach((btn) => {
+        btn.disabled = isIgnored;
+      });
+
+      const currentChild = this.syncSlotList.children[index];
+      if (currentChild !== rowEl) {
+        this.syncSlotList.insertBefore(rowEl, currentChild || null);
+      }
+    });
   }
 
   initPreferencesModal() {
@@ -4287,7 +7789,7 @@ class AppHub {
       } else if (changedKey === 'autoSubs' && slot.subtitleEngine) {
         if (!slot.subtitleEngine.supported) continue;
         if (slot.subtitleEngine.enabled !== Boolean(prefs.autoSubs)) {
-          if (slot.currentStreamData?.isLive) {
+          if (slot.currentStreamData?.isLive || slot.isVodMode) {
             slot.subtitleEngine.toggle();
           } else {
             slot.subtitleEngine.enabled = Boolean(prefs.autoSubs);
@@ -4301,9 +7803,10 @@ class AppHub {
       } else if (changedKey === 'subSecondaryLang' && slot.subtitleEngine) {
         slot.subtitleEngine.setSecondaryLang(prefs.subSecondaryLang);
       } else if (
-        (changedKey === 'cdnSoop' && slot.currentStreamData?.platform === 'soop') ||
+        !slot.isVodMode &&
+        ((changedKey === 'cdnSoop' && slot.currentStreamData?.platform === 'soop') ||
         (changedKey === 'cdnChzzk' && slot.currentStreamData?.platform === 'chzzk') ||
-        (changedKey === 'cdnCime' && slot.currentStreamData?.platform === 'cime')
+        (changedKey === 'cdnCime' && slot.currentStreamData?.platform === 'cime'))
       ) {
         slot.changeCdn(prefs[changedKey]);
       }
@@ -4627,10 +8130,10 @@ class AppHub {
         }
         return null;
       }
-      if (res && res.success && res.data?.isLive) {
+      if (res && res.success && (res.data?.isLive || res.data?.isVod)) {
         await slot.loadStream(res.data);
         this.customInput.value = '';
-        if (options.mode === 'replay') {
+        if (options.mode === 'replay' && !res.data.isVod) {
           setTimeout(() => slot.toggleCatchReplay(), 800);
         }
         return slot;

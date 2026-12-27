@@ -437,7 +437,11 @@ export class SubtitleEngine {
     this.mode = this.isBilingual ? 'bilingual' : this.primaryLang;
     this.updateMenuUI();
     if (this.enabled && this.slot.currentStreamData?.platform === 'soop') {
-      this.slot.danmakuEngine?.sendSubtitleLang(this.primaryLang, this.secondaryLang, this.isBilingual);
+      if (this.slot.isVodMode) {
+        this.slot.vodCtrl?.onSubtitleSettingsChanged();
+      } else {
+        this.slot.danmakuEngine?.sendSubtitleLang(this.primaryLang, this.secondaryLang, this.isBilingual);
+      }
     }
     this.slot.slotManager?.saveState();
   }
@@ -447,7 +451,11 @@ export class SubtitleEngine {
     this.mode = this.isBilingual ? 'bilingual' : this.primaryLang;
     this.updateMenuUI();
     if (this.enabled && this.slot.currentStreamData?.platform === 'soop') {
-      this.slot.danmakuEngine?.sendSubtitleLang(this.primaryLang, this.secondaryLang, this.isBilingual);
+      if (this.slot.isVodMode) {
+        this.slot.vodCtrl?.onSubtitleSettingsChanged();
+      } else {
+        this.slot.danmakuEngine?.sendSubtitleLang(this.primaryLang, this.secondaryLang, this.isBilingual);
+      }
     }
     this.slot.slotManager?.saveState();
   }
@@ -457,7 +465,11 @@ export class SubtitleEngine {
     this.mode = this.isBilingual ? 'bilingual' : this.primaryLang;
     this.updateMenuUI();
     if (this.enabled && this.slot.currentStreamData?.platform === 'soop') {
-      this.slot.danmakuEngine?.sendSubtitleLang(this.primaryLang, this.secondaryLang, this.isBilingual);
+      if (this.slot.isVodMode) {
+        this.slot.vodCtrl?.onSubtitleSettingsChanged();
+      } else {
+        this.slot.danmakuEngine?.sendSubtitleLang(this.primaryLang, this.secondaryLang, this.isBilingual);
+      }
     }
     this.slot.slotManager?.saveState();
   }
@@ -515,7 +527,11 @@ export class SubtitleEngine {
     this.mode = mode;
     this.updateMenuUI();
     if (this.enabled && this.slot.currentStreamData?.platform === 'soop') {
-      this.slot.danmakuEngine?.sendSubtitleLang(this.primaryLang, this.secondaryLang, this.isBilingual);
+      if (this.slot.isVodMode) {
+        this.slot.vodCtrl?.onSubtitleSettingsChanged();
+      } else {
+        this.slot.danmakuEngine?.sendSubtitleLang(this.primaryLang, this.secondaryLang, this.isBilingual);
+      }
     }
     this.slot.slotManager?.saveState();
   }
@@ -636,6 +652,13 @@ export class SubtitleEngine {
   start() {
     this.stop();
     const streamData = this.slot.currentStreamData || this.slot.streamData;
+    if (streamData?.isVod && streamData.platform === 'soop') {
+      this.supported = true;
+      this.enabled = true;
+      this.updateButtonState();
+      this.slot.vodCtrl?.syncSubtitleOverlay(true);
+      return;
+    }
     if (!streamData || !streamData.isLive) {
       if (this.slot.showToast) {
         this.slot.showToast('请先连接直播间以获取实时字幕');

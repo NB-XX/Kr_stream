@@ -68,6 +68,84 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         .catch((err) => sendResponse({ success: false, error: err.message }));
       return true;
 
+    case 'GET_SOOP_VOD_COMMENTS':
+      StreamResolver.fetchSoopVodComments(payload.bjId, payload.titleNo, payload.options || payload)
+        .then((result) => sendResponse({ success: true, data: result }))
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+
+    case 'GET_VOD_COMMENTS':
+      (payload.platform === 'chzzk'
+        ? StreamResolver.fetchChzzkVodComments(payload.titleNo || payload.videoNo, payload.options || payload)
+        : StreamResolver.fetchSoopVodComments(payload.bjId || payload.channelId, payload.titleNo, payload.options || payload))
+        .then((result) => sendResponse({ success: true, data: result }))
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+
+    case 'GET_SOOP_CHANNEL_VODS':
+      StreamResolver.fetchSoopChannelVods(payload.bjId, payload.options || payload)
+        .then((result) => sendResponse({ success: true, data: result }))
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+
+    case 'GET_CHANNEL_VODS':
+      (payload.platform === 'chzzk'
+        ? StreamResolver.fetchChzzkChannelVods(payload.channelId || payload.bjId, payload.options || payload)
+        : StreamResolver.fetchSoopChannelVods(payload.bjId || payload.channelId, payload.options || payload))
+        .then((result) => sendResponse({ success: true, data: result }))
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+
+    case 'GET_SOOP_VOD_SUBS_CHUNK':
+      StreamResolver.fetchSoopVodSubtitlesChunk(payload)
+        .then((result) => sendResponse({ success: true, data: result }))
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+
+    case 'GET_SOOP_VOD_CHAT_CHUNK':
+      StreamResolver.fetchSoopVodChatChunk(payload)
+        .then((result) => sendResponse({ success: true, data: result }))
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+
+    case 'GET_CHZZK_VOD_CHAT_CHUNK':
+      StreamResolver.fetchChzzkVodChatChunk(payload)
+        .then((result) => sendResponse({ success: true, data: result }))
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+
+    case 'GET_SOOP_VOD_STATS':
+      StreamResolver.fetchSoopVodStats(payload)
+        .then((result) => sendResponse({ success: true, data: result }))
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+
+    case 'GET_SOOP_VOD_CLIP_MAP':
+      StreamResolver.fetchSoopVodClipMap(payload)
+        .then((result) => sendResponse({ success: true, data: result }))
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+
+    case 'GET_VOD_CLIP_MAP':
+      (payload.platform === 'chzzk'
+        ? StreamResolver.fetchChzzkVodClipMap(payload)
+        : StreamResolver.fetchSoopVodClipMap(payload))
+        .then((result) => sendResponse({ success: true, data: result }))
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+
+    case 'FIND_SOOP_VOD_BY_TIME':
+      StreamResolver.findSoopVodByRealTime(payload)
+        .then((result) => sendResponse({ success: true, data: result }))
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+
+    case 'FIND_VOD_BY_TIME':
+      StreamResolver.findVodByRealTime(payload)
+        .then((result) => sendResponse({ success: true, data: result }))
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+
     case 'GET_CHZZK_REPLAY':
       StreamResolver.getChzzkTimeMachine(payload.channelId, payload.options)
         .then((result) => sendResponse({ success: true, data: result }))

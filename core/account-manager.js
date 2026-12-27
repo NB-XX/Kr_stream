@@ -69,7 +69,7 @@ export class AccountManager {
     try {
       const extensionId = chrome.runtime.id;
       const rulesToAdd = [];
-      const ruleIdsToRemove = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010, 10011, 10012, 10013, 10014, 10015];
+      const ruleIdsToRemove = [10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010, 10011, 10012, 10013, 10014, 10015, 10016, 10017, 10018];
 
       // 1. Chzzk API 动态凭证注入规则 (Rule 10001 & Rule 10014)
       const chzzkCookie = await this.getCookieString(['naver.com', 'chzzk.naver.com']);
@@ -381,6 +381,69 @@ export class AccountManager {
           urlFilter: '||ci.me',
           initiatorDomains: [extensionId],
           resourceTypes: ['xmlhttprequest', 'media', 'other']
+        }
+      });
+
+      // 13. SOOP VOD / Catch / CatchStory 接口凭证与 Referer 规则 (Rule 10016)
+      const soopVodHeaders = [
+        { header: 'Origin', operation: 'set', value: 'https://vod.sooplive.com' },
+        { header: 'Referer', operation: 'set', value: 'https://vod.sooplive.com/' }
+      ];
+      if (soopCookie) {
+        soopVodHeaders.push({ header: 'Cookie', operation: 'set', value: soopCookie });
+      }
+      rulesToAdd.push({
+        id: 10016,
+        priority: 28,
+        action: {
+          type: 'modifyHeaders',
+          requestHeaders: soopVodHeaders
+        },
+        condition: {
+          regexFilter: '^https://api[.]m[.]sooplive[.](?:com|co[.]kr)/(?:station/video|catchstory)/',
+          initiatorDomains: [extensionId],
+          resourceTypes: ['xmlhttprequest', 'other']
+        }
+      });
+
+      // 14. SOOP VOD 热度统计与录播字幕接口规则 (Rule 10017)
+      rulesToAdd.push({
+        id: 10017,
+        priority: 28,
+        action: {
+          type: 'modifyHeaders',
+          requestHeaders: soopVodHeaders
+        },
+        condition: {
+          regexFilter: '^https://(?:apisabana[.]sooplive[.](?:com|co[.]kr)/service/vod_star2_stats[.]php|translate-api[.]sooplive[.](?:com|co[.]kr)/subtitle/vod/)',
+          initiatorDomains: [extensionId],
+          resourceTypes: ['xmlhttprequest', 'other']
+        }
+      });
+
+      // 15. Chzzk VOD / Clip 评论接口与 NeonPlayer 播放清单规则 (Rule 10018)
+      const chzzkDeviceId = chzzkCookie?.match(/ba\.uuid=([^;]+)/)?.[1]?.trim() || '00000000-0000-4000-8000-000000000001';
+      const chzzkVodApiHeaders = [
+        { header: 'Origin', operation: 'set', value: 'https://chzzk.naver.com' },
+        { header: 'Referer', operation: 'set', value: 'https://chzzk.naver.com/' },
+        { header: 'Front-Client-Platform-Type', operation: 'set', value: 'PC' },
+        { header: 'Front-Client-Product-Type', operation: 'set', value: 'web' },
+        { header: 'deviceId', operation: 'set', value: chzzkDeviceId }
+      ];
+      if (chzzkCookie) {
+        chzzkVodApiHeaders.push({ header: 'Cookie', operation: 'set', value: chzzkCookie });
+      }
+      rulesToAdd.push({
+        id: 10018,
+        priority: 28,
+        action: {
+          type: 'modifyHeaders',
+          requestHeaders: chzzkVodApiHeaders
+        },
+        condition: {
+          regexFilter: '^https://apis[.]naver[.]com/(?:nng_main/nng_comment_api/|neonplayer/vodplay/)',
+          initiatorDomains: [extensionId],
+          resourceTypes: ['xmlhttprequest', 'other']
         }
       });
 
@@ -894,6 +957,7 @@ export class AccountManager {
         chatChannelId: liveInfo.chatChannelId || '',
         streamer: ch.channelName || 'Chzzk 主播',
         isLive: isOpen,
+        geoRestricted: Boolean(liveInfo.krOnlyViewing || liveInfo.blindType === 'ABROAD' || item.krOnlyViewing),
         hasTimeMachine: Boolean(liveInfo.timeMachine),
         isSubtitle: false,
         subtitlesSupported: false,
